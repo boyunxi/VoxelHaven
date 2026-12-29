@@ -1,0 +1,452 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import cors from 'cors';
+import express, { type Request, type Response } from 'express';
+import multer from 'multer';
+import { WebSocket, WebSocketServer } from 'ws';
+import {
+  ensureDirs,
+  ensureRsaKeys,
+  getStore,
+  hashPassword,
+  saveStore,
+  scanLoaderMods,
+  TEXTURES_DIR,
+} from './store.js';
+import { yggdrasilRouter } from './yggdrasil.js';
+
+const PORT = Number(process.env.PORT || 3800);
+ensureDirs();
+ensureRsaKeys();
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: '5mb' }));
+
+// Static textures for skins & capes
+app.use('/textures', express.static(TEXTURES_DIR));
+
+// Yggdrasil external auth & skin protocol
+app.use('/api/yggdrasil', yggdrasilRouter);
+
+// Upload storage for skins/capes
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 2 * 1024 * 1024 },
+});
+
+// Simulated demo console logs when live MC server bridge is offline
+const demoLogs: Array<{ ts: string; level: string; message: string }> = [
+  { ts: new Date().toISOString(), level: 'INFO', message: '[VoxelHaven] Web 管理后台与 Yggdrasil 外置登录服务已就绪' },
+  { ts: new Date().toISOString(), level: 'INFO', message: '[CompatLayer] 已挂载 Fabric 1.21.1 与 NeoForge 1.21.1 分发清单' },
+  { ts: new Date().toISOString(), level: 'WARN', message: '[Bridge] 未检测到实时 MC 服务端 (127.0.0.1:25580)，当前以离线演示模式运行' },
+];
+
+const demoWaystones = [
+  { name: '主城广场界碑', ownerUuid: '9b2f5a10-7c4e-4b3a-8e21-102030405060', dimension: 'minecraft:overworld', x: 12, y: 68, z: -24 },
+  { name: '星晶矿脉前哨', ownerUuid: '9b2f5a10-7c4e-4b3a-8e21-102030405060', dimension: 'minecraft:overworld', x: 248, y: 42, z: -312 },
+];
+
+async function bridgeFetch(endpoint: string, init?: RequestInit): Promise<{ ok: boolean; data?: any }> {
+  const store = getStore();
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1200);
+    const res = await fetch(`${store.bridgeUrl}${endpoint}`, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${store.bridgeToken}`,
+        'Content-Type': 'application/json',
+        ...(init?.headers || {}),
+      },
+    });
+    clearTimeout(timer);
+    if (!res.ok) return { ok: false };
+    return { ok: true, data: await res.json() };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function getDemoStatus() {
+  const store = getStore();
+  const activeModules = Object.entries(store.modulePolicy)
+    .filter(([, m]) => m.enabled)
+    .map(([id]) => id);
+  const jitter = Math.sin(Date.now() / 4000) * 0.15;
+  return {
+    online: false,
+    demoMode: true,
+    brand: store.serverName,
+    loader: 'Fabric / NeoForge',
+    minecraftVersion: '1.21.1',
+    modVersion: '1.0.0',
+    motd: '离线演示模式 — 启动 MC 服务端后自动切换为实时数据',
+    tps: Number((19.85 + jitter).toFixed(2)),
+    mspt: Number((14.2 - jitter * 4).toFixed(2)),
+    memoryUsedMb: 1420 + Math.round(Math.sin(Date.now() / 6000) * 45),
+    memoryMaxMb: 4096,
+    playersOnline: 0,
+    maxPlayers: 40,
+    activeModules,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+// --- Bridge APIs ---
+app.get('/api/bridge/status', async (_req: Request, res: Response) => {
+  const live = await bridgeFetch('/api/status');
+  if (live.ok) {
+    res.json({ ...live.data, demoMode: false });
+    return;
+  }
+  res.json(getDemoStatus());
+});
+
+app.get('/api/bridge/players', async (_req: Request, res: Response) => {
+  const live = await bridgeFetch('/api/players');
+  if (live.ok) {
+    res.json({ ...live.data, demoMode: false });
+    return;
+  }
+  const store = getStore();
+  res.json({
+    demoMode: true,
+    players: store.accounts.map((a) => ({
+      uuid: a.uuid,
+      name: a.username,
+      title: a.title,
+      starCoins: a.starCoins,
+      online: false,
+      ping: 0,
+      x: 12,
+      y: 68,
+      z: -24,
+      dimension: 'minecraft:overworld',
+    })),
+  });
+});
+
+app.get('/api/bridge/waystones', async (_req: Request, res: Response) => {
+  const live = await bridgeFetch('/api/waystones');
+  if (live.ok) {
+    res.json({ ...live.data, demoMode: false });
+    return;
+  }
+  res.json({ demoMode: true, waystones: demoWaystones });
+});
+
+app.get('/api/bridge/modules', async (_req: Request, res: Response) => {
+  const live = await bridgeFetch('/api/modules');
+  if (live.ok) {
+    res.json({ ...live.data, demoMode: false });
+    return;
+  }
+  const store = getStore();
+  res.json({
+    demoMode: true,
+    modules: Object.entries(store.modulePolicy).map(([id, m]) => ({ id, ...m })),
+  });
+});
+
+app.post('/api/bridge/modules/toggle', async (req: Request, res: Response) => {
+  const { moduleId, enabled } = req.body ?? {};
+  const store = getStore();
+  if (store.modulePolicy[moduleId]) {
+    store.modulePolicy[moduleId].enabled = Boolean(enabled);
+    saveStore(store);
+  }
+  const live = await bridgeFetch('/api/modules/toggle', {
+    method: 'POST',
+    body: JSON.stringify({ moduleId, enabled: Boolean(enabled) }),
+  });
+  const msg = `[ModulePolicy] 模块 ${moduleId} 已切换为 ${enabled ? '开启' : '关闭'}${live.ok ? '（已实时同步至服务端）' : '（已保存至面板策略）'}`;
+  demoLogs.push({ ts: new Date().toISOString(), level: 'INFO', message: msg });
+  broadcastConsole({ ts: new Date().toISOString(), level: 'INFO', message: msg });
+  res.json({ ok: true, syncedLive: live.ok, moduleId, enabled: Boolean(enabled) });
+});
+
+app.post('/api/bridge/command', async (req: Request, res: Response) => {
+  const command = String(req.body?.command || '').trim();
+  if (!command) {
+    res.status(400).json({ error: 'Command is required' });
+    return;
+  }
+  const live = await bridgeFetch('/api/command', {
+    method: 'POST',
+    body: JSON.stringify({ command }),
+  });
+  if (live.ok) {
+    const out = Array.isArray(live.data?.output) ? live.data.output : [];
+    const entry = { ts: new Date().toISOString(), level: 'CMD', message: `/${command} -> ${out.join(' | ') || 'OK'}` };
+    broadcastConsole(entry);
+    res.json({ ok: true, demoMode: false, output: out });
+    return;
+  }
+  const reply = command.startsWith('vh info')
+    ? 'VoxelHaven 体素秘境 v1.0.0 | 双端兼容层: Fabric & NeoForge 1.21.1 | 当前处于离线演示模式'
+    : `已记录模拟指令: /${command}（接入真实服务端后将主线程实时执行）`;
+  const entry = { ts: new Date().toISOString(), level: 'CMD', message: `/${command} -> ${reply}` };
+  demoLogs.push(entry);
+  broadcastConsole(entry);
+  res.json({ ok: true, demoMode: true, output: [reply] });
+});
+
+app.get('/api/bridge/logs', async (_req: Request, res: Response) => {
+  const live = await bridgeFetch('/api/logs');
+  if (live.ok) {
+    res.json({ ...live.data, demoMode: false });
+    return;
+  }
+  res.json({ demoMode: true, logs: demoLogs.slice(-120) });
+});
+
+app.post('/api/bridge/config', (req: Request, res: Response) => {
+  const { bridgeUrl, bridgeToken, defaultServerAddress } = req.body ?? {};
+  const store = getStore();
+  if (bridgeUrl) store.bridgeUrl = String(bridgeUrl).replace(/\/$/, '');
+  if (bridgeToken) store.bridgeToken = String(bridgeToken);
+  if (defaultServerAddress) {
+    store.defaultServerAddress = String(defaultServerAddress);
+    store.manifests.fabric.defaultServerAddress = store.defaultServerAddress;
+    store.manifests.neoforge.defaultServerAddress = store.defaultServerAddress;
+  }
+  saveStore(store);
+  res.json({ ok: true, bridgeUrl: store.bridgeUrl, defaultServerAddress: store.defaultServerAddress });
+});
+
+app.get('/api/bridge/config', (_req: Request, res: Response) => {
+  const store = getStore();
+  res.json({
+    bridgeUrl: store.bridgeUrl,
+    serverName: store.serverName,
+    defaultServerAddress: store.defaultServerAddress,
+    hasToken: Boolean(store.bridgeToken),
+  });
+});
+
+// --- Accounts & Skin Station APIs ---
+app.get('/api/accounts', (_req: Request, res: Response) => {
+  const store = getStore();
+  res.json({
+    accounts: store.accounts.map((a) => ({
+      id: a.id,
+      username: a.username,
+      uuid: a.uuid,
+      uuidNoDash: a.uuidNoDash,
+      role: a.role,
+      title: a.title,
+      starCoins: a.starCoins,
+      skinUrl: a.skinHash ? `/textures/${a.skinHash}.png` : null,
+      skinModel: a.skinModel || 'default',
+      capeUrl: a.capeHash ? `/textures/${a.capeHash}.png` : null,
+      createdAt: a.createdAt,
+    })),
+  });
+});
+
+app.post('/api/accounts/register', (req: Request, res: Response) => {
+  const { username, password, title } = req.body ?? {};
+  const cleanName = String(username || '').trim();
+  if (!/^[a-zA-Z0-9_]{3,16}$/.test(cleanName)) {
+    res.status(400).json({ error: '用户名需为 3–16 位字母、数字或下划线' });
+    return;
+  }
+  if (!password || String(password).length < 6) {
+    res.status(400).json({ error: '密码长度至少 6 位' });
+    return;
+  }
+  const store = getStore();
+  if (store.accounts.some((a) => a.username.toLowerCase() === cleanName.toLowerCase())) {
+    res.status(409).json({ error: '该用户名已被注册' });
+    return;
+  }
+  const pw = hashPassword(String(password));
+  const uuid = crypto.randomUUID();
+  const acc = {
+    id: crypto.randomUUID(),
+    username: cleanName,
+    passwordHash: pw.hash,
+    passwordSalt: pw.salt,
+    uuid,
+    uuidNoDash: uuid.replaceAll('-', ''),
+    role: 'player' as const,
+    title: String(title || '初来乍到').slice(0, 16),
+    starCoins: 100,
+    skinModel: 'default' as const,
+    createdAt: new Date().toISOString(),
+  };
+  store.accounts.push(acc);
+  saveStore(store);
+  res.status(201).json({
+    id: acc.id,
+    username: acc.username,
+    uuid: acc.uuid,
+    uuidNoDash: acc.uuidNoDash,
+    title: acc.title,
+    starCoins: acc.starCoins,
+  });
+});
+
+app.patch('/api/accounts/:uuid', (req: Request, res: Response) => {
+  const store = getStore();
+  const target = String(req.params.uuid).replaceAll('-', '').toLowerCase();
+  const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === target);
+  if (!acc) {
+    res.status(404).json({ error: '未找到该账号' });
+    return;
+  }
+  if (typeof req.body?.starCoins === 'number') {
+    acc.starCoins = Math.max(0, Math.round(req.body.starCoins));
+  }
+  if (typeof req.body?.title === 'string' && req.body.title.trim()) {
+    acc.title = req.body.title.trim().slice(0, 16);
+  }
+  saveStore(store);
+  res.json({ ok: true, uuid: acc.uuid, title: acc.title, starCoins: acc.starCoins });
+});
+
+app.post('/api/accounts/:uuid/skin', upload.single('file'), (req: Request, res: Response) => {
+  const store = getStore();
+  const target = String(req.params.uuid).replaceAll('-', '').toLowerCase();
+  const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === target);
+  if (!acc) {
+    res.status(404).json({ error: '未找到该账号' });
+    return;
+  }
+  if (!req.file) {
+    res.status(400).json({ error: '请上传 PNG 皮肤文件' });
+    return;
+  }
+  const hash = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
+  fs.writeFileSync(path.join(TEXTURES_DIR, `${hash}.png`), req.file.buffer);
+  acc.skinHash = hash;
+  acc.skinModel = req.body?.model === 'slim' ? 'slim' : 'default';
+  saveStore(store);
+  res.json({ ok: true, skinUrl: `/textures/${hash}.png`, model: acc.skinModel });
+});
+
+app.post('/api/accounts/:uuid/cape', upload.single('file'), (req: Request, res: Response) => {
+  const store = getStore();
+  const target = String(req.params.uuid).replaceAll('-', '').toLowerCase();
+  const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === target);
+  if (!acc) {
+    res.status(404).json({ error: '未找到该账号' });
+    return;
+  }
+  if (!req.file) {
+    res.status(400).json({ error: '请上传 PNG 披风文件' });
+    return;
+  }
+  const hash = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
+  fs.writeFileSync(path.join(TEXTURES_DIR, `${hash}.png`), req.file.buffer);
+  acc.capeHash = hash;
+  saveStore(store);
+  res.json({ ok: true, capeUrl: `/textures/${hash}.png` });
+});
+
+// --- Distribution Manifest Center ---
+app.get('/api/distribution/manifest/:loader', (req: Request, res: Response) => {
+  const loader = req.params.loader === 'neoforge' ? 'neoforge' : 'fabric';
+  const store = getStore();
+  const manifest = store.manifests[loader];
+  const baseUrl = `${req.protocol}://${req.get('host')}`;
+  res.json({
+    ...manifest,
+    yggdrasilUrl: `${baseUrl}/api/yggdrasil`,
+    serverName: store.serverName,
+    mods: manifest.mods.map(({ sourcePath: _sp, ...publicMod }) => ({
+      ...publicMod,
+      downloadUrl: `${baseUrl}/api/distribution/files/${encodeURIComponent(publicMod.fileName)}`,
+    })),
+  });
+});
+
+app.post('/api/distribution/mods/scan', (_req: Request, res: Response) => {
+  const store = getStore();
+  const now = new Date().toISOString();
+  store.manifests.fabric.mods = scanLoaderMods('fabric');
+  store.manifests.fabric.updatedAt = now;
+  store.manifests.neoforge.mods = scanLoaderMods('neoforge');
+  store.manifests.neoforge.updatedAt = now;
+  saveStore(store);
+  res.json({
+    ok: true,
+    fabricCount: store.manifests.fabric.mods.length,
+    neoforgeCount: store.manifests.neoforge.mods.length,
+    updatedAt: now,
+  });
+});
+
+app.post('/api/distribution/mods/toggle', (req: Request, res: Response) => {
+  const { loader, modId, enabled } = req.body ?? {};
+  const targetLoader = loader === 'neoforge' ? 'neoforge' : 'fabric';
+  const store = getStore();
+  const mod = store.manifests[targetLoader].mods.find((m) => m.id === modId);
+  if (!mod) {
+    res.status(404).json({ error: '未找到指定模组条目' });
+    return;
+  }
+  mod.enabled = Boolean(enabled);
+  store.manifests[targetLoader].updatedAt = new Date().toISOString();
+  saveStore(store);
+  res.json({ ok: true, modId, enabled: mod.enabled });
+});
+
+app.get('/api/distribution/files/:filename', (req: Request, res: Response) => {
+  const fileName = path.basename(String(req.params.filename));
+  const store = getStore();
+  const all = [...store.manifests.fabric.mods, ...store.manifests.neoforge.mods];
+  const entry = all.find((m) => m.fileName === fileName);
+  if (!entry || !fs.existsSync(entry.sourcePath)) {
+    res.status(404).json({ error: '文件不存在或尚未编译' });
+    return;
+  }
+  res.download(entry.sourcePath, entry.fileName);
+});
+
+// Serve built frontend when present
+const clientDist = path.resolve(process.cwd(), '..', 'client', 'dist');
+if (fs.existsSync(clientDist)) {
+  app.use(express.static(clientDist));
+  app.get('/{*splat}', (_req, res) => {
+    res.sendFile(path.join(clientDist, 'index.html'));
+  });
+}
+
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: '/ws/console' });
+
+function broadcastConsole(entry: { ts: string; level: string; message: string }) {
+  const raw = JSON.stringify({ type: 'log', payload: entry });
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(raw);
+    }
+  }
+}
+
+wss.on('connection', (ws) => {
+  ws.send(JSON.stringify({ type: 'snapshot', payload: demoLogs.slice(-60) }));
+});
+
+// Periodic telemetry tick broadcast
+setInterval(async () => {
+  if (wss.clients.size === 0) return;
+  const live = await bridgeFetch('/api/status');
+  const status = live.ok ? { ...live.data, demoMode: false } : getDemoStatus();
+  const raw = JSON.stringify({ type: 'status', payload: status });
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(raw);
+    }
+  }
+}, 2500);
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`[VoxelHaven Web Panel] listening on http://127.0.0.1:${PORT}`);
+  console.log(`[Yggdrasil API] http://127.0.0.1:${PORT}/api/yggdrasil`);
+});

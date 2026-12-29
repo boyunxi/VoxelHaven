@@ -1,0 +1,115 @@
+@import "tailwindcss";
+
+:root {
+  --vh-bg: #1e1610;
+  --vh-panel: #36281c;
+  --vh-inner: #271d14;
+  --vh-light: #7c5c3b;
+  --vh-dark: #19110a;
+  --vh-accent: #e8b94c;
+  --vh-text: #f7efe0;
+  --vh-muted: #bfa888;
+}
+
+[data-theme="DEEPSLATE_NIGHT"] {
+  --vh-bg: #10141c;
+  --vh-panel: #232a36;
+  --vh-inner: #181d26;
+  --vh-light: #4e5e78;
+  --vh-dark: #0e1118;
+  --vh-accent: #4ad7df;
+  --vh-text: #ecf4ff;
+  --vh-muted: #8fa3bd;
+}
+
+[data-theme="AMBER_FORGE"] {
+  --vh-bg: #1a0f0a;
+  --vh-panel: #322018;
+  --vh-inner: #241610;
+  --vh-light: #935733;
+  --vh-dark: #140b07;
+  --vh-accent: #ff963e;
+  --vh-text: #fff0e0;
+  --vh-muted: #c9a185;
+}
+
+[data-theme="EMERALD_VALE"] {
+  --vh-bg: #0e1a14;
+  --vh-panel: #1f3329;
+  --vh-inner: #16241d;
+  --vh-light: #4c8266;
+  --vh-dark: #0a140f;
+  --vh-accent: #53e08e;
+  --vh-text: #eafff2;
+  --vh-muted: #92bca3;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background-color: var(--vh-bg);
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+  background-size: 24px 24px;
+  color: var(--vh-text);
+  font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+}
+
+.pixel-panel {
+  background: var(--vh-panel);
+  border: 2px solid #0c0907;
+  box-shadow:
+    inset 2px 2px 0 0 var(--vh-light),
+    inset -2px -2px 0 0 var(--vh-dark),
+    0 4px 0 0 rgba(0, 0, 0, 0.35);
+}
+
+.pixel-well {
+  background: var(--vh-inner);
+  border: 2px solid #0c0907;
+  box-shadow: inset 2px 2px 0 0 rgba(0, 0, 0, 0.4);
+}
+
+.pixel-btn {
+  background: var(--vh-panel);
+  border: 2px solid #0c0907;
+  box-shadow:
+    inset 2px 2px 0 0 var(--vh-light),
+    inset -2px -2px 0 0 var(--vh-dark);
+  color: var(--vh-text);
+  cursor: pointer;
+  transition: transform 60ms ease, filter 120ms ease;
+}
+
+.pixel-btn:hover {
+  filter: brightness(1.12);
+}
+
+.pixel-btn:active {
+  transform: translateY(1px);
+  box-shadow: inset 2px 2px 0 0 var(--vh-dark);
+}
+
+.pixel-btn-accent {
+  background: var(--vh-accent);
+  color: #16100a;
+  font-weight: 700;
+  border: 2px solid #0c0907;
+  box-shadow:
+    inset 2px 2px 0 0 rgba(255, 255, 255, 0.45),
+    inset -2px -2px 0 0 rgba(0, 0, 0, 0.3);
+}
+
+.pixel-art {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.font-pixel {
+  font-family: ui-monospace, "JetBrains Mono", "Cascadia Mono", monospace;
+  letter-spacing: 0.04em;
+}
