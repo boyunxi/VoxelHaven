@@ -6,6 +6,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
+use crate::state::normalize_loader;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManifestMod {
@@ -17,6 +19,10 @@ pub struct ManifestMod {
     pub sha256: String,
     pub required: bool,
     pub enabled: bool,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub mod_loader: Option<String>,
     pub description: String,
     pub download_url: String,
 }
@@ -60,7 +66,7 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 pub fn fetch_manifest(panel_url: &str, loader: &str) -> Result<DistributionManifest, String> {
-    let safe_loader = if loader == "neoforge" { "neoforge" } else { "fabric" };
+    let safe_loader = normalize_loader(loader);
     let url = format!("{}/api/distribution/manifest/{safe_loader}", panel_url.trim_end_matches('/'));
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -170,7 +176,7 @@ pub fn sync_instance(
     Ok((
         manifest,
         SyncReport {
-            loader: if loader == "neoforge" { "neoforge".to_string() } else { "fabric".to_string() },
+            loader: normalize_loader(loader).to_string(),
             instance_dir: instance_dir.to_string_lossy().to_string(),
             mods_dir: mods_dir.to_string_lossy().to_string(),
             downloaded,

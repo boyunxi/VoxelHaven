@@ -14,7 +14,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("status");
     let panel_url = get_arg(&args, "--panel").unwrap_or_else(|| "http://127.0.0.1:3800".to_string());
-    let loader = get_arg(&args, "--loader").unwrap_or_else(|| "fabric".to_string());
+    let loader = get_arg(&args, "--loader").unwrap_or_else(|| "hybrid".to_string());
     let instance_dir = get_arg(&args, "--instance-dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| default_instance_dir(&loader));
@@ -78,7 +78,7 @@ fn main() {
             }
             _ => {
                 return Err(
-                    "用法: vh-launcher-cli <status|login|sync|launch> [--panel URL] [--loader fabric|neoforge] [--instance-dir DIR]".to_string()
+                    "用法: vh-launcher-cli <status|login|sync|launch> [--panel URL] [--loader hybrid|neoforge|fabric] [--instance-dir DIR]".to_string()
                 );
             }
         }

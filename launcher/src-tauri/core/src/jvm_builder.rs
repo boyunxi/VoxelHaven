@@ -43,6 +43,10 @@ pub fn build_launch_command(spec: LaunchSpec<'_>) -> BuiltLaunchCommand {
         "-Dminecraft.launcher.version=1.0.0".to_string(),
     ];
 
+    if spec.loader == "hybrid" {
+        args.push("-Dvoxelhaven.hybrid=true".to_string());
+    }
+
     if spec.profile.mode == "yggdrasil" {
         if let Some(ygg_url) = &spec.profile.yggdrasil_url {
             let injector = spec
@@ -58,7 +62,7 @@ pub fn build_launch_command(spec: LaunchSpec<'_>) -> BuiltLaunchCommand {
         }
     }
 
-    let main_class = if spec.loader == "neoforge" {
+    let main_class = if spec.loader == "neoforge" || spec.loader == "hybrid" {
         "cpw.mods.bootstraplauncher.BootstrapLauncher"
     } else {
         "net.fabricmc.loader.impl.launch.knot.KnotClient"

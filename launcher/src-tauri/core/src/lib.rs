@@ -78,4 +78,32 @@ mod tests {
             .contains("cpw.mods.bootstraplauncher.BootstrapLauncher"));
         assert!(cmd.display_command.contains("--userType legacy"));
     }
+
+    #[test]
+    fn launch_command_supports_hybrid_yggdrasil() {
+        let mut profile = create_offline_profile("SteveAdmin");
+        profile.mode = "yggdrasil".to_string();
+        profile.access_token = "secret-hybrid".to_string();
+        profile.yggdrasil_url = Some("http://127.0.0.1:3800/api/yggdrasil".to_string());
+
+        let cmd = build_launch_command(LaunchSpec {
+            loader: "hybrid",
+            minecraft_version: "1.21.1",
+            instance_dir: Path::new("/tmp/vh-hybrid"),
+            java_executable: None,
+            authlib_injector_jar: Some("/tmp/authlib-injector.jar"),
+            memory_mb: 4096,
+            server_address: Some("127.0.0.1:25565"),
+            profile: &profile,
+        });
+        assert!(cmd.display_command.contains("-Dvoxelhaven.hybrid=true"));
+        assert!(cmd
+            .display_command
+            .contains("cpw.mods.bootstraplauncher.BootstrapLauncher"));
+        assert!(cmd.display_command.contains("VoxelHaven-hybrid-1.21.1"));
+        assert!(cmd
+            .display_command
+            .contains("-javaagent:/tmp/authlib-injector.jar=http://127.0.0.1:3800/api/yggdrasil"));
+        assert!(!cmd.display_command.contains("secret-hybrid"));
+    }
 }

@@ -44,7 +44,7 @@ fn save_launcher_state(
         }
     }
     if let Some(l) = loader {
-        if l == "fabric" || l == "neoforge" {
+        if l == "hybrid" || l == "fabric" || l == "neoforge" {
             state.loader = l;
         }
     }

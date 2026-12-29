@@ -8,9 +8,11 @@ export interface AuthProfile {
   yggdrasilUrl?: string;
 }
 
+export type LoaderKind = 'hybrid' | 'fabric' | 'neoforge';
+
 export interface LauncherState {
   panelUrl: string;
-  loader: 'fabric' | 'neoforge';
+  loader: LoaderKind;
   memoryMb: number;
   serverAddress: string;
   theme: string;
@@ -37,12 +39,14 @@ export interface ManifestMod {
   sha256: string;
   required: boolean;
   enabled: boolean;
+  category?: 'runtime' | 'core' | 'module' | 'config';
+  modLoader?: 'hybrid-core' | 'neoforge' | 'fabric' | 'dual' | 'unknown';
   description: string;
   downloadUrl: string;
 }
 
 export interface DistributionManifest {
-  loader: 'fabric' | 'neoforge';
+  loader: LoaderKind;
   minecraftVersion: string;
   loaderVersion: string;
   manifestVersion: string;
@@ -63,8 +67,8 @@ export async function getLauncherState(): Promise<LauncherState> {
   }
   return {
     panelUrl: 'http://127.0.0.1:3800',
-    loader: 'fabric',
-    memoryMb: 3072,
+    loader: 'hybrid',
+    memoryMb: 4096,
     serverAddress: '127.0.0.1:25565',
     theme: 'CLASSIC_OAK',
     profile: {
@@ -90,7 +94,7 @@ export async function saveLauncherState(patch: Partial<LauncherState>): Promise<
   return { ...cur, ...patch };
 }
 
-export async function fetchManifest(loader: 'fabric' | 'neoforge'): Promise<DistributionManifest> {
+export async function fetchManifest(loader: LoaderKind): Promise<DistributionManifest> {
   if (isTauriRuntime()) {
     return invoke<DistributionManifest>('fetch_manifest', { loader });
   }
@@ -116,7 +120,7 @@ export async function loginAccount(
 }
 
 export async function syncAndPrepare(
-  loader: 'fabric' | 'neoforge',
+  loader: LoaderKind,
   selectedOptionalIds?: string[],
 ): Promise<{ report: SyncReport; launchCommand: string; manifest: DistributionManifest }> {
   if (isTauriRuntime()) {
@@ -126,7 +130,7 @@ export async function syncAndPrepare(
 }
 
 export async function launchGame(
-  loader: 'fabric' | 'neoforge',
+  loader: LoaderKind,
 ): Promise<{ pid: number; launchCommand: string }> {
   return invoke('launch_game', { loader });
 }
