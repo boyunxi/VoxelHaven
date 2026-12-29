@@ -172,6 +172,11 @@ public class ServerBridgeHttp {
         body.put("online", true);
         body.put("brand", VoxelHavenConstants.DISPLAY_NAME);
         body.put("loader", PlatformServices.PLATFORM.getPlatformName());
+        body.put("runtimeLabel", PlatformServices.PLATFORM.getRuntimeLabel());
+        body.put("hybridMode", PlatformServices.PLATFORM.isHybridMode());
+        body.put("hybridEngine", PlatformServices.PLATFORM.getHybridEngine());
+        body.put("loadedNeoForgeMods", PlatformServices.PLATFORM.getNativeModIds());
+        body.put("loadedFabricMods", PlatformServices.PLATFORM.getFabricModIds());
         body.put("minecraftVersion", server.getServerVersion());
         body.put("modVersion", VoxelHavenConstants.MOD_VERSION);
         body.put("motd", VoxelHavenConfig.get().motd);

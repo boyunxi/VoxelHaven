@@ -34,13 +34,23 @@ public final class RealmCommands {
                 .then(Commands.literal("info").executes(ctx -> {
                     CommandSourceStack src = ctx.getSource();
                     VoxelHavenConfig cfg = VoxelHavenConfig.get();
-                    src.sendSuccess(() -> Component.literal(
+                    StringBuilder msg = new StringBuilder(
                             "§6=== VoxelHaven 体素秘境 v" + VoxelHavenConstants.MOD_VERSION + " ===\n"
-                                    + "§7加载器: §b" + PlatformServices.PLATFORM.getPlatformName()
+                                    + "§7加载器: §b" + PlatformServices.PLATFORM.getRuntimeLabel()
                                     + " §7| 兼容层: §ev" + VoxelHavenConstants.COMPAT_VERSION + "\n"
                                     + "§7启用模块: §a" + String.join(", ", ModuleManager.getActiveModuleIds()) + "\n"
                                     + "§7传送界碑费用: §e" + cfg.waystoneTeleportCostCoins + " 星币"
-                    ), false);
+                    );
+                    if (PlatformServices.PLATFORM.isHybridMode()) {
+                        var nfMods = PlatformServices.PLATFORM.getNativeModIds();
+                        var fbMods = PlatformServices.PLATFORM.getFabricModIds();
+                        msg.append("\n§7双核引擎: §d").append(PlatformServices.PLATFORM.getHybridEngine())
+                                .append(" §7| NeoForge 模组: §e").append(nfMods.size())
+                                .append(" §7| Fabric 模组: §b").append(fbMods.size())
+                                .append(" §7(§f").append(fbMods.isEmpty() ? "无" : String.join(", ", fbMods)).append("§7)");
+                    }
+                    String finalMsg = msg.toString();
+                    src.sendSuccess(() -> Component.literal(finalMsg), false);
                     return 1;
                 }))
                 .then(Commands.literal("spawn").executes(ctx -> {

@@ -193,7 +193,7 @@ public class WorkshopConfigScreen extends Screen {
             g.drawString(this.font, "默认服务器名称", panelX + 20, contentY + 1, theme.textMuted, true);
             g.drawString(this.font, "默认服务器地址 (host:port)", panelX + 20, contentY + 35, theme.textMuted, true);
             g.drawString(this.font,
-                    "当前运行加载器: " + PlatformServices.PLATFORM.getPlatformName()
+                    "当前运行加载器: " + PlatformServices.PLATFORM.getRuntimeLabel()
                             + " | 兼容层: v" + VoxelHavenConstants.COMPAT_VERSION,
                     panelX + 20, contentY + 100, theme.accent, true);
         }

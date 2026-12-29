@@ -40,4 +40,22 @@ public class FabricPlatformHelper implements IPlatformHelper {
                 .sorted()
                 .toList();
     }
+
+    @Override
+    public Collection<String> getFabricModIds() {
+        return FabricLoader.getInstance().getAllMods().stream()
+                .map(mod -> mod.getMetadata().getId())
+                .filter(id -> !isFabricBuiltinOrApi(id))
+                .sorted()
+                .toList();
+    }
+
+    private static boolean isFabricBuiltinOrApi(String id) {
+        return id.equals("minecraft")
+                || id.equals("java")
+                || id.equals("fabricloader")
+                || id.equals("mixinextras")
+                || id.equals("fabric-api")
+                || id.startsWith("fabric-");
+    }
 }

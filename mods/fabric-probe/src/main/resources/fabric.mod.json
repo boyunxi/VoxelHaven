@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "voxelhaven_fabric_probe",
+  "version": "${version}",
+  "name": "VoxelHaven Fabric Hybrid Probe",
+  "description": "Pure Fabric 1.21.1 probe mod used to verify simultaneous NeoForge + Fabric execution inside VoxelHaven Hybrid runtime.",
+  "authors": ["${mod_author}"],
+  "license": "${license}",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.voxelhaven.fabricprobe.VoxelHavenFabricProbe"
+    ],
+    "client": [
+      "com.voxelhaven.fabricprobe.VoxelHavenFabricProbeClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "fabric-api": "*",
+    "minecraft": "~${minecraft_version}",
+    "java": ">=${java_version}"
+  }
+}

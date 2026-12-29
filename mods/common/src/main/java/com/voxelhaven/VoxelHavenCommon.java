@@ -46,9 +46,17 @@ public final class VoxelHavenCommon {
         VoxelHavenConstants.LOG.info(
                 "VoxelHaven {} initialized on {} via Compat Layer v{}",
                 VoxelHavenConstants.MOD_VERSION,
-                PlatformServices.PLATFORM.getPlatformName(),
+                PlatformServices.PLATFORM.getRuntimeLabel(),
                 VoxelHavenConstants.COMPAT_VERSION
         );
+        if (PlatformServices.PLATFORM.isHybridMode()) {
+            VoxelHavenConstants.LOG.info(
+                    "Hybrid runtime active via {} | NeoForge mods: {} | Fabric mods: {}",
+                    PlatformServices.PLATFORM.getHybridEngine(),
+                    PlatformServices.PLATFORM.getNativeModIds(),
+                    PlatformServices.PLATFORM.getFabricModIds()
+            );
+        }
     }
 
     public static RealmDataStore getDataStore() {

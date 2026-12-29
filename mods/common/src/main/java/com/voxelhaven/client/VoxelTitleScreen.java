@@ -105,7 +105,7 @@ public class VoxelTitleScreen extends Screen {
         PixelDrawHelper.drawPixelSky(g, this.width, this.height, theme, ticks);
 
         // Top-left loader & theme badges
-        String loaderBadge = PlatformServices.PLATFORM.getPlatformName() + " 1.21.1 · Compat v" + VoxelHavenConstants.COMPAT_VERSION;
+        String loaderBadge = PlatformServices.PLATFORM.getRuntimeLabel() + " 1.21.1 · Compat v" + VoxelHavenConstants.COMPAT_VERSION;
         PixelDrawHelper.drawBadge(g, this.font, 10, 8, loaderBadge, theme.panelBg, theme.accent);
 
         // Title banner card
