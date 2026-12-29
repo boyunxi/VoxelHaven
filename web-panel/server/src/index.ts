@@ -6,14 +6,18 @@ import cors from 'cors';
 import express, { type Request, type Response } from 'express';
 import multer from 'multer';
 import { WebSocket, WebSocketServer } from 'ws';
+import { inspectModJar } from './jarInspect.js';
 import {
   ensureDirs,
   ensureRsaKeys,
   getStore,
   hashPassword,
+  MODS_UPLOAD_DIR,
   saveStore,
+  scanHybridMods,
   scanLoaderMods,
   TEXTURES_DIR,
+  type LoaderType,
 } from './store.js';
 import { yggdrasilRouter } from './yggdrasil.js';
 
@@ -36,6 +40,18 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 2 * 1024 * 1024 },
 });
+
+// Upload storage for NeoForge / Fabric mod JARs
+const modUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024 },
+});
+
+function normalizeLoaderType(raw: unknown): LoaderType {
+  if (raw === 'fabric') return 'fabric';
+  if (raw === 'neoforge') return 'neoforge';
+  return 'hybrid';
+}
 
 // Simulated demo console logs when live MC server bridge is offline
 const demoLogs: Array<{ ts: string; level: string; message: string }> = [
@@ -81,7 +97,12 @@ function getDemoStatus() {
     online: false,
     demoMode: true,
     brand: store.serverName,
-    loader: 'Fabric / NeoForge',
+    loader: 'NeoForge',
+    runtimeLabel: 'NeoForge + Fabric (Hybrid)',
+    hybridMode: true,
+    hybridEngine: 'Sinytra Connector',
+    loadedNeoForgeMods: ['voxelhaven'],
+    loadedFabricMods: ['voxelhaven_fabric_probe'],
     minecraftVersion: '1.21.1',
     modVersion: '1.0.0',
     motd: '离线演示模式 — 启动 MC 服务端后自动切换为实时数据',
@@ -211,6 +232,7 @@ app.post('/api/bridge/config', (req: Request, res: Response) => {
   if (bridgeToken) store.bridgeToken = String(bridgeToken);
   if (defaultServerAddress) {
     store.defaultServerAddress = String(defaultServerAddress);
+    store.manifests.hybrid.defaultServerAddress = store.defaultServerAddress;
     store.manifests.fabric.defaultServerAddress = store.defaultServerAddress;
     store.manifests.neoforge.defaultServerAddress = store.defaultServerAddress;
   }
@@ -350,7 +372,7 @@ app.post('/api/accounts/:uuid/cape', upload.single('file'), (req: Request, res: 
 
 // --- Distribution Manifest Center ---
 app.get('/api/distribution/manifest/:loader', (req: Request, res: Response) => {
-  const loader = req.params.loader === 'neoforge' ? 'neoforge' : 'fabric';
+  const loader = normalizeLoaderType(req.params.loader);
   const store = getStore();
   const manifest = store.manifests[loader];
   const baseUrl = `${req.protocol}://${req.get('host')}`;
@@ -368,22 +390,88 @@ app.get('/api/distribution/manifest/:loader', (req: Request, res: Response) => {
 app.post('/api/distribution/mods/scan', (_req: Request, res: Response) => {
   const store = getStore();
   const now = new Date().toISOString();
-  store.manifests.fabric.mods = scanLoaderMods('fabric');
+  store.manifests.hybrid.mods = scanHybridMods(store.manifests.hybrid.mods);
+  store.manifests.hybrid.updatedAt = now;
+  store.manifests.fabric.mods = scanLoaderMods('fabric', store.manifests.fabric.mods);
   store.manifests.fabric.updatedAt = now;
-  store.manifests.neoforge.mods = scanLoaderMods('neoforge');
+  store.manifests.neoforge.mods = scanLoaderMods('neoforge', store.manifests.neoforge.mods);
   store.manifests.neoforge.updatedAt = now;
   saveStore(store);
   res.json({
     ok: true,
+    hybridCount: store.manifests.hybrid.mods.length,
     fabricCount: store.manifests.fabric.mods.length,
     neoforgeCount: store.manifests.neoforge.mods.length,
     updatedAt: now,
   });
 });
 
+app.post('/api/distribution/mods/upload', modUpload.single('file'), (req: Request, res: Response) => {
+  if (!req.file) {
+    res.status(400).json({ error: '请上传 .jar 模组文件' });
+    return;
+  }
+  const safeName = path.basename(req.file.originalname).replace(/[^a-zA-Z0-9._+-]/g, '_');
+  if (!safeName.toLowerCase().endsWith('.jar')) {
+    res.status(400).json({ error: '仅支持 .jar 模组文件' });
+    return;
+  }
+  const detected = inspectModJar(req.file.buffer, safeName);
+  if (!detected.validZip || detected.modLoader === 'unknown') {
+    res.status(400).json({ error: '未在 JAR 中检测到 fabric.mod.json 或 neoforge.mods.toml，请确认是有效的 1.21.1 模组' });
+    return;
+  }
+  if (detected.modId === 'voxelhaven') {
+    res.status(409).json({ error: '禁止重复上传核心模组 voxelhaven（避免双核冲突）' });
+    return;
+  }
+
+  fs.mkdirSync(MODS_UPLOAD_DIR, { recursive: true });
+  fs.writeFileSync(path.join(MODS_UPLOAD_DIR, safeName), req.file.buffer);
+
+  const store = getStore();
+  const now = new Date().toISOString();
+  store.manifests.hybrid.mods = scanHybridMods(store.manifests.hybrid.mods);
+  store.manifests.hybrid.updatedAt = now;
+  store.manifests.fabric.mods = scanLoaderMods('fabric', store.manifests.fabric.mods);
+  store.manifests.fabric.updatedAt = now;
+  store.manifests.neoforge.mods = scanLoaderMods('neoforge', store.manifests.neoforge.mods);
+  store.manifests.neoforge.updatedAt = now;
+  saveStore(store);
+
+  const added = store.manifests.hybrid.mods.find((m) => m.fileName === safeName);
+  res.status(201).json({
+    ok: true,
+    detected,
+    mod: added ? (({ sourcePath: _sp, ...pub }) => pub)(added) : null,
+  });
+});
+
+app.delete('/api/distribution/mods/:modId', (req: Request, res: Response) => {
+  const modId = String(req.params.modId);
+  const store = getStore();
+  const target = store.manifests.hybrid.mods.find((m) => m.id === modId && m.uploaded);
+  if (!target) {
+    res.status(404).json({ error: '未找到可删除的上传模组' });
+    return;
+  }
+  if (fs.existsSync(target.sourcePath)) {
+    fs.unlinkSync(target.sourcePath);
+  }
+  const now = new Date().toISOString();
+  store.manifests.hybrid.mods = scanHybridMods(store.manifests.hybrid.mods);
+  store.manifests.hybrid.updatedAt = now;
+  store.manifests.fabric.mods = scanLoaderMods('fabric', store.manifests.fabric.mods);
+  store.manifests.fabric.updatedAt = now;
+  store.manifests.neoforge.mods = scanLoaderMods('neoforge', store.manifests.neoforge.mods);
+  store.manifests.neoforge.updatedAt = now;
+  saveStore(store);
+  res.json({ ok: true, deleted: modId, fileName: target.fileName });
+});
+
 app.post('/api/distribution/mods/toggle', (req: Request, res: Response) => {
   const { loader, modId, enabled } = req.body ?? {};
-  const targetLoader = loader === 'neoforge' ? 'neoforge' : 'fabric';
+  const targetLoader = normalizeLoaderType(loader);
   const store = getStore();
   const mod = store.manifests[targetLoader].mods.find((m) => m.id === modId);
   if (!mod) {
@@ -399,13 +487,17 @@ app.post('/api/distribution/mods/toggle', (req: Request, res: Response) => {
 app.get('/api/distribution/files/:filename', (req: Request, res: Response) => {
   const fileName = path.basename(String(req.params.filename));
   const store = getStore();
-  const all = [...store.manifests.fabric.mods, ...store.manifests.neoforge.mods];
+  const all = [
+    ...store.manifests.hybrid.mods,
+    ...store.manifests.fabric.mods,
+    ...store.manifests.neoforge.mods,
+  ];
   const entry = all.find((m) => m.fileName === fileName);
   if (!entry || !fs.existsSync(entry.sourcePath)) {
     res.status(404).json({ error: '文件不存在或尚未编译' });
     return;
   }
-  res.download(entry.sourcePath, entry.fileName);
+  res.download(entry.sourcePath, entry.fileName, { dotfiles: 'allow' });
 });
 
 // Serve built frontend when present
@@ -413,7 +505,7 @@ const clientDist = path.resolve(process.cwd(), '..', 'client', 'dist');
 if (fs.existsSync(clientDist)) {
   app.use(express.static(clientDist));
   app.get('/{*splat}', (_req, res) => {
-    res.sendFile(path.join(clientDist, 'index.html'));
+    res.sendFile(path.join(clientDist, 'index.html'), { dotfiles: 'allow' });
   });
 }
 

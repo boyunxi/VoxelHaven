@@ -30,6 +30,11 @@ interface ServerStatus {
   demoMode?: boolean;
   brand: string;
   loader: string;
+  runtimeLabel?: string;
+  hybridMode?: boolean;
+  hybridEngine?: string;
+  loadedNeoForgeMods?: string[];
+  loadedFabricMods?: string[];
   minecraftVersion: string;
   modVersion: string;
   motd: string;
@@ -77,12 +82,17 @@ interface ManifestMod {
   sha256: string;
   required: boolean;
   enabled: boolean;
+  category?: 'runtime' | 'core' | 'module' | 'config';
+  modLoader?: 'hybrid-core' | 'neoforge' | 'fabric' | 'dual' | 'unknown';
+  uploaded?: boolean;
   description: string;
   downloadUrl: string;
 }
 
+type LoaderChoice = 'hybrid' | 'neoforge' | 'fabric';
+
 interface ManifestData {
-  loader: 'fabric' | 'neoforge';
+  loader: LoaderChoice;
   minecraftVersion: string;
   loaderVersion: string;
   manifestVersion: string;
@@ -105,7 +115,7 @@ export default function App() {
   const [waystones, setWaystones] = useState<any[]>([]);
   const [modules, setModules] = useState<ModuleItem[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
-  const [manifestLoader, setManifestLoader] = useState<'fabric' | 'neoforge'>('fabric');
+  const [manifestLoader, setManifestLoader] = useState<LoaderChoice>('hybrid');
   const [manifest, setManifest] = useState<ManifestData | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -147,7 +157,7 @@ export default function App() {
     if (cf?.bridgeUrl) setBridgeUrl(cf.bridgeUrl);
   }, []);
 
-  const loadManifest = useCallback(async (loader: 'fabric' | 'neoforge') => {
+  const loadManifest = useCallback(async (loader: LoaderChoice) => {
     const data = await fetch(`/api/distribution/manifest/${loader}`).then((r) => r.json());
     setManifest(data);
   }, []);
@@ -240,8 +250,31 @@ export default function App() {
 
   const rescanManifests = async () => {
     const res = await fetch('/api/distribution/mods/scan', { method: 'POST' }).then((r) => r.json());
-    showToast(`已刷新产物: Fabric ${res.fabricCount} 个 / NeoForge ${res.neoforgeCount} 个`);
+    showToast(`已刷新产物: Hybrid ${res.hybridCount} / NeoForge ${res.neoforgeCount} / Fabric ${res.fabricCount}`);
     loadManifest(manifestLoader);
+  };
+
+  const uploadModJar = async (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch('/api/distribution/mods/upload', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!res.ok) {
+      showToast(`上传失败: ${data.error}`);
+      return;
+    }
+    showToast(
+      `已上传 ${data.mod?.fileName || file.name}（自动识别为 ${String(data.detected?.modLoader || 'unknown').toUpperCase()}）`,
+    );
+    loadManifest(manifestLoader);
+  };
+
+  const deleteUploadedMod = async (modId: string) => {
+    const res = await fetch(`/api/distribution/mods/${encodeURIComponent(modId)}`, { method: 'DELETE' });
+    if (res.ok) {
+      showToast(`已移除上传模组 ${modId}`);
+      loadManifest(manifestLoader);
+    }
   };
 
   const toggleManifestMod = async (modId: string, enabled: boolean) => {
@@ -409,12 +442,14 @@ export default function App() {
               </div>
 
               <div className="pixel-panel p-4">
-                <div className="text-xs" style={{ color: 'var(--vh-muted)' }}>双端核心加载器</div>
-                <div className="text-lg font-pixel font-bold mt-1" style={{ color: 'var(--vh-accent)' }}>
-                  {status?.loader ?? 'Fabric / NeoForge'}
+                <div className="text-xs" style={{ color: 'var(--vh-muted)' }}>双核混装加载器</div>
+                <div className="text-base font-pixel font-bold mt-1" style={{ color: 'var(--vh-accent)' }}>
+                  {status?.runtimeLabel ?? status?.loader ?? 'NeoForge + Fabric'}
                 </div>
                 <div className="text-xs mt-1" style={{ color: 'var(--vh-muted)' }}>
-                  启用模块: {status?.activeModules?.length ?? 0} 个
+                  {status?.hybridMode
+                    ? `NeoForge ${status.loadedNeoForgeMods?.length ?? 0} · Fabric ${status.loadedFabricMods?.length ?? 0}`
+                    : `启用模块: ${status?.activeModules?.length ?? 0} 个`}
                 </div>
               </div>
             </div>
@@ -701,61 +736,111 @@ export default function App() {
         {tab === 'distribution' && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex gap-2">
-                {(['fabric', 'neoforge'] as const).map((ldr) => (
+              <div className="flex flex-wrap gap-2">
+                {([
+                  { id: 'hybrid', label: 'HYBRID (NeoForge + Fabric)' },
+                  { id: 'neoforge', label: 'NEOFORGE 1.21.1' },
+                  { id: 'fabric', label: 'FABRIC 1.21.1' },
+                ] as const).map((ldr) => (
                   <button
-                    key={ldr}
-                    onClick={() => setManifestLoader(ldr)}
-                    className={`px-4 py-2 text-xs font-pixel uppercase ${
-                      manifestLoader === ldr ? 'pixel-btn-accent' : 'pixel-btn'
+                    key={ldr.id}
+                    onClick={() => setManifestLoader(ldr.id)}
+                    className={`px-3.5 py-2 text-xs font-pixel ${
+                      manifestLoader === ldr.id ? 'pixel-btn-accent' : 'pixel-btn'
                     }`}
                   >
-                    {ldr} 1.21.1
+                    {ldr.label}
                   </button>
                 ))}
               </div>
-              <button onClick={rescanManifests} className="pixel-btn px-3 py-2 text-xs flex items-center gap-1.5">
-                <RefreshCw className="w-3.5 h-3.5" /> 刷新构建产物 & SHA-256
-              </button>
+              <div className="flex gap-2">
+                <label className="pixel-btn-accent px-3 py-2 text-xs flex items-center gap-1.5 cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" /> 上传 NeoForge/Fabric JAR
+                  <input
+                    type="file"
+                    accept=".jar"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) uploadModJar(f);
+                      e.currentTarget.value = '';
+                    }}
+                  />
+                </label>
+                <button onClick={rescanManifests} className="pixel-btn px-3 py-2 text-xs flex items-center gap-1.5">
+                  <RefreshCw className="w-3.5 h-3.5" /> 刷新构建产物 & SHA-256
+                </button>
+              </div>
             </div>
 
             {manifest && (
               <div className="pixel-panel p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between text-xs gap-2" style={{ color: 'var(--vh-muted)' }}>
                   <span>清单版本: <strong className="font-pixel text-white">v{manifest.manifestVersion}</strong></span>
-                  <span>加载器版本: <strong className="font-pixel text-white">{manifest.loaderVersion}</strong></span>
+                  <span>运行内核: <strong className="font-pixel text-white">{manifest.loaderVersion}</strong></span>
                   <span>默认直连: <strong className="font-pixel text-white">{manifest.defaultServerAddress}</strong></span>
                 </div>
                 {manifest.mods.length === 0 ? (
                   <div className="pixel-well p-6 text-center text-sm" style={{ color: 'var(--vh-muted)' }}>
-                    尚未检测到编译后的 JAR，请先运行 Gradle 构建并点击「刷新构建产物」。
+                    尚未检测到编译后的 JAR，请先运行 Gradle 构建或上传模组后点击「刷新构建产物」。
                   </div>
                 ) : (
                   <div className="space-y-2">
-                    {manifest.mods.map((mod) => (
-                      <div key={mod.id} className="pixel-well p-3 flex flex-wrap items-center justify-between gap-3">
-                        <div className="min-w-0 flex-1">
-                          <div className="font-semibold text-sm">{mod.name}</div>
-                          <div className="text-xs font-pixel mt-0.5 truncate" style={{ color: 'var(--vh-accent)' }}>
-                            {mod.fileName} · {(mod.size / 1024).toFixed(1)} KB
+                    {manifest.mods.map((mod) => {
+                      const tagColor =
+                        mod.modLoader === 'fabric'
+                          ? '#4ad7df'
+                          : mod.modLoader === 'neoforge'
+                          ? '#ff963e'
+                          : mod.modLoader === 'hybrid-core'
+                          ? '#d88cff'
+                          : '#53e08e';
+                      const tagLabel =
+                        mod.modLoader === 'hybrid-core'
+                          ? 'HYBRID CORE'
+                          : (mod.modLoader || 'MOD').toUpperCase();
+                      return (
+                        <div key={mod.id} className="pixel-well p-3 flex flex-wrap items-center justify-between gap-3">
+                          <div className="min-w-0 flex-1">
+                            <div className="font-semibold text-sm flex flex-wrap items-center gap-2">
+                              <span>{mod.name}</span>
+                              <span
+                                className="text-[10px] font-pixel px-1.5 py-0.5 border border-black bg-black/40"
+                                style={{ color: tagColor }}
+                              >
+                                {tagLabel}
+                              </span>
+                            </div>
+                            <div className="text-xs font-pixel mt-0.5 truncate" style={{ color: 'var(--vh-accent)' }}>
+                              {mod.fileName} · {(mod.size / 1024).toFixed(1)} KB
+                            </div>
+                            <div className="text-[11px] font-pixel mt-0.5 truncate opacity-70">
+                              SHA-256: {mod.sha256}
+                            </div>
                           </div>
-                          <div className="text-[11px] font-pixel mt-0.5 truncate opacity-70">
-                            SHA-256: {mod.sha256}
+                          <div className="flex items-center gap-2">
+                            <a href={mod.downloadUrl} className="pixel-btn px-2.5 py-1.5 text-xs">
+                              下载 JAR
+                            </a>
+                            <button
+                              onClick={() => toggleManifestMod(mod.id, !mod.enabled)}
+                              className={`px-2.5 py-1.5 text-xs ${mod.enabled ? 'pixel-btn-accent' : 'pixel-btn'}`}
+                            >
+                              {mod.enabled ? '已启用分发' : '已停用'}
+                            </button>
+                            {mod.uploaded && (
+                              <button
+                                onClick={() => deleteUploadedMod(mod.id)}
+                                className="pixel-btn px-2.5 py-1.5 text-xs"
+                                style={{ color: '#ff7a70' }}
+                              >
+                                删除
+                              </button>
+                            )}
                           </div>
                         </div>
-                        <div className="flex items-center gap-2">
-                          <a href={mod.downloadUrl} className="pixel-btn px-2.5 py-1.5 text-xs">
-                            下载 JAR
-                          </a>
-                          <button
-                            onClick={() => toggleManifestMod(mod.id, !mod.enabled)}
-                            className={`px-2.5 py-1.5 text-xs ${mod.enabled ? 'pixel-btn-accent' : 'pixel-btn'}`}
-                          >
-                            {mod.enabled ? '已启用分发' : '已停用'}
-                          </button>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
