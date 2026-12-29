@@ -18,6 +18,9 @@
 npm-debug.log*
 pnpm-debug.log*
 
+# Rust / Tauri
+**/target/
+
 # Runtime / Local state
 web-panel/server/data/runtime/
 web-panel/server/data/uploads/

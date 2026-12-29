@@ -1,0 +1,85 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #1e1610;
+  --panel: #36281c;
+  --inner: #251b13;
+  --light: #7c5c3b;
+  --dark: #19110a;
+  --accent: #e8b94c;
+  --text: #f7efe0;
+  --muted: #bfa888;
+}
+
+[data-theme="DEEPSLATE_NIGHT"] {
+  --bg: #10141c;
+  --panel: #232a36;
+  --inner: #171c25;
+  --light: #4e5e78;
+  --dark: #0e1118;
+  --accent: #4ad7df;
+  --text: #ecf4ff;
+  --muted: #8fa3bd;
+}
+
+[data-theme="AMBER_FORGE"] {
+  --bg: #1a0f0a;
+  --panel: #322018;
+  --inner: #21140e;
+  --light: #935733;
+  --dark: #140b07;
+  --accent: #ff963e;
+  --text: #fff0e0;
+  --muted: #c9a185;
+}
+
+[data-theme="EMERALD_VALE"] {
+  --bg: #0e1a14;
+  --panel: #1f3329;
+  --inner: #15231c;
+  --light: #4c8266;
+  --dark: #0a140f;
+  --accent: #53e08e;
+  --text: #eafff2;
+  --muted: #92bca3;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Noto Sans SC", "PingFang SC", system-ui, sans-serif;
+  user-select: none;
+}
+
+.pixel-panel {
+  background: var(--panel);
+  border: 2px solid #0c0907;
+  box-shadow: inset 2px 2px 0 0 var(--light), inset -2px -2px 0 0 var(--dark), 0 4px 0 rgba(0, 0, 0, 0.35);
+}
+
+.pixel-well {
+  background: var(--inner);
+  border: 2px solid #0c0907;
+  box-shadow: inset 2px 2px 0 rgba(0, 0, 0, 0.45);
+}
+
+.pixel-btn {
+  background: var(--panel);
+  border: 2px solid #0c0907;
+  box-shadow: inset 2px 2px 0 0 var(--light), inset -2px -2px 0 0 var(--dark);
+  cursor: pointer;
+}
+
+.pixel-btn:hover {
+  filter: brightness(1.1);
+}
+
+.pixel-btn-accent {
+  background: var(--accent);
+  color: #16100a;
+  font-weight: 700;
+  border: 2px solid #0c0907;
+  box-shadow: inset 2px 2px 0 rgba(255, 255, 255, 0.45), inset -2px -2px 0 rgba(0, 0, 0, 0.3);
+  cursor: pointer;
+}
