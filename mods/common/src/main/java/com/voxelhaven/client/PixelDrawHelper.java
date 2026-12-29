@@ -64,8 +64,8 @@ public final class PixelDrawHelper {
             g.fill(x, horizonY - step, x + 16, horizonY - step + 4, 0xFF3E6B3A);
         }
         // Decorative glowing voxel sun/moon orb
-        int orbX = w - 68;
-        int orbY = 34;
+        int orbX = w - 34;
+        int orbY = 12;
         g.fill(orbX - 4, orbY - 4, orbX + 20, orbY + 20, (0x33 << 24) | (theme.accent & 0xFFFFFF));
         g.fill(orbX, orbY, orbX + 16, orbY + 16, theme.accent);
         g.fill(orbX + 2, orbY + 2, orbX + 10, orbY + 10, 0x88FFFFFF);

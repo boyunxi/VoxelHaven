@@ -50,13 +50,37 @@ public class ServerBridgeHttp {
         this.server = server;
     }
 
+    private static String resolveBridgeHost() {
+        String env = System.getenv("VOXELHAVEN_BRIDGE_HOST");
+        return (env != null && !env.isBlank()) ? env.trim() : VoxelHavenConfig.get().bridgeHost;
+    }
+
+    private static int resolveBridgePort() {
+        String env = System.getenv("VOXELHAVEN_BRIDGE_PORT");
+        if (env != null && !env.isBlank()) {
+            try {
+                return Integer.parseInt(env.trim());
+            } catch (NumberFormatException ignored) {
+                VoxelHavenConstants.LOG.warn("Invalid VOXELHAVEN_BRIDGE_PORT '{}', falling back to config", env);
+            }
+        }
+        return VoxelHavenConfig.get().bridgePort;
+    }
+
+    private static String resolveBridgeToken() {
+        String env = System.getenv("VOXELHAVEN_BRIDGE_TOKEN");
+        return (env != null && !env.isBlank()) ? env.trim() : VoxelHavenConfig.get().bridgeToken;
+    }
+
     public void start() {
         VoxelHavenConfig cfg = VoxelHavenConfig.get();
         if (!cfg.bridgeEnabled) {
             return;
         }
+        String host = resolveBridgeHost();
+        int port = resolveBridgePort();
         try {
-            InetSocketAddress addr = new InetSocketAddress(cfg.bridgeHost, cfg.bridgePort);
+            InetSocketAddress addr = new InetSocketAddress(host, port);
             httpServer = HttpServer.create(addr, 0);
             httpServer.createContext("/api/status", ex -> handleAuth(ex, this::handleStatus));
             httpServer.createContext("/api/players", ex -> handleAuth(ex, this::handlePlayers));
@@ -71,10 +95,10 @@ public class ServerBridgeHttp {
                 return t;
             }));
             httpServer.start();
-            appendLog("INFO", "ServerBridge HTTP started on http://" + cfg.bridgeHost + ":" + cfg.bridgePort + " (" + PlatformServices.PLATFORM.getPlatformName() + ")");
-            VoxelHavenConstants.LOG.info("VoxelHaven ServerBridge listening on {}:{}", cfg.bridgeHost, cfg.bridgePort);
+            appendLog("INFO", "ServerBridge HTTP started on http://" + host + ":" + port + " (" + PlatformServices.PLATFORM.getPlatformName() + ")");
+            VoxelHavenConstants.LOG.info("VoxelHaven ServerBridge listening on {}:{}", host, port);
         } catch (IOException e) {
-            VoxelHavenConstants.LOG.warn("Could not start VoxelHaven ServerBridge on {}:{}: {}", cfg.bridgeHost, cfg.bridgePort, e.getMessage());
+            VoxelHavenConstants.LOG.warn("Could not start VoxelHaven ServerBridge on {}:{}: {}", host, port, e.getMessage());
         }
     }
 
@@ -102,11 +126,12 @@ public class ServerBridgeHttp {
                 }
             }
             if (count > 0) {
-                double avg = sum / count;
-                lastMspt = Math.round(avg * 100.0) / 100.0;
-                lastTps = Math.min(20.0, Math.round((1000.0 / Math.max(50.0, avg)) * 100.0) / 100.0);
+                double avgIntervalMs = sum / count;
+                lastTps = Math.min(20.0, Math.round((1000.0 / Math.max(50.0, avgIntervalMs)) * 100.0) / 100.0);
             }
         }
+        double rawMspt = server.getAverageTickTimeNanos() / 1_000_000.0;
+        lastMspt = Math.round(rawMspt * 100.0) / 100.0;
     }
 
     public synchronized void appendLog(String level, String message) {
@@ -126,7 +151,7 @@ public class ServerBridgeHttp {
     }
 
     private void handleAuth(HttpExchange exchange, Handler handler) throws IOException {
-        String expected = "Bearer " + VoxelHavenConfig.get().bridgeToken;
+        String expected = "Bearer " + resolveBridgeToken();
         String auth = exchange.getRequestHeaders().getFirst("Authorization");
         if (auth == null || !auth.equals(expected)) {
             sendJson(exchange, 401, Map.of("error", "Unauthorized"));
@@ -213,7 +238,16 @@ public class ServerBridgeHttp {
         }
         String raw = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
         JsonObject obj = GSON.fromJson(raw, JsonObject.class);
-        String moduleId = obj.get("moduleId").getAsString();
+        if (obj == null || !obj.has("moduleId") || obj.get("moduleId").isJsonNull()
+                || !obj.has("enabled") || obj.get("enabled").isJsonNull()) {
+            sendJson(ex, 400, Map.of("error", "moduleId and enabled are required"));
+            return;
+        }
+        String moduleId = obj.get("moduleId").getAsString().trim();
+        if (moduleId.isEmpty()) {
+            sendJson(ex, 400, Map.of("error", "moduleId must not be blank"));
+            return;
+        }
         boolean enabled = obj.get("enabled").getAsBoolean();
         boolean ok = ModuleManager.setModuleEnabled(moduleId, enabled);
         if (!ok) {
@@ -232,9 +266,17 @@ public class ServerBridgeHttp {
         }
         String raw = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
         JsonObject obj = GSON.fromJson(raw, JsonObject.class);
+        if (obj == null || !obj.has("command") || obj.get("command").isJsonNull()) {
+            sendJson(ex, 400, Map.of("error", "command is required"));
+            return;
+        }
         String cmd = obj.get("command").getAsString().trim();
         if (cmd.startsWith("/")) {
-            cmd = cmd.substring(1);
+            cmd = cmd.substring(1).trim();
+        }
+        if (cmd.isEmpty()) {
+            sendJson(ex, 400, Map.of("error", "command must not be blank"));
+            return;
         }
         String finalCmd = cmd;
         CompletableFuture<List<String>> future = new CompletableFuture<>();

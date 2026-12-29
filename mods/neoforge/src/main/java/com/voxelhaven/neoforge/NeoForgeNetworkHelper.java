@@ -64,12 +64,16 @@ public class NeoForgeNetworkHelper implements INetworkHelper {
 
     @Override
     public void sendToPlayer(ServerPlayer player, CustomPacketPayload payload) {
-        PacketDistributor.sendToPlayer(player, payload);
+        if (player.connection != null && player.connection.hasChannel(payload)) {
+            PacketDistributor.sendToPlayer(player, payload);
+        }
     }
 
     @Override
     public void sendToAllPlayers(MinecraftServer server, CustomPacketPayload payload) {
-        PacketDistributor.sendToAllPlayers(payload);
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            sendToPlayer(player, payload);
+        }
     }
 
     @Override

@@ -49,8 +49,8 @@ public class WaystoneScreen extends Screen {
     }
 
     @Override
-    public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
-        this.renderBackground(g, mouseX, mouseY, partialTick);
+    public void renderBackground(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
+        super.renderBackground(g, mouseX, mouseY, partialTick);
         ThemePreset theme = VoxelHavenConfig.get().getThemePreset();
         int panelW = 290;
         int panelH = 220;
@@ -66,7 +66,10 @@ public class WaystoneScreen extends Screen {
         if (ClientProfileState.getWaystones().isEmpty()) {
             g.drawCenteredString(this.font, "§7尚未激活其他传送界碑", this.width / 2, panelY + 98, theme.textMuted);
         }
+    }
 
+    @Override
+    public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
         super.render(g, mouseX, mouseY, partialTick);
     }
 }
