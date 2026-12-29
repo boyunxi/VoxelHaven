@@ -23,47 +23,47 @@ VoxelHaven/
 
 ## 核心亮点
 
-1. **自研跨加载器兼容层 (`com.voxelhaven.compat`)**
+1. **Hybrid 单实例双核混装（NeoForge + Fabric 同时运行）**
+   - 客户端与服务端均基于 **NeoForge 1.21.1 + Sinytra Connector (`2.0.0-beta.17`) + Forgified Fabric API (`0.116.15+2.3.6`) + Connector Extras (`1.12.1`)**，可在**同一个进程**里同时放置并加载 NeoForge `.jar` 和 Fabric `.jar` 模组。
+   - 内置纯 Fabric 探针模组 `mods/fabric-probe`（`voxelhaven_fabric_probe`，注册 `/vhfabric`），已实机验证与原生 NeoForge `voxelhaven` 主模组在同一个服务端及客户端进程内同时生效。
+   - `IPlatformHelper` 与 `ServerBridgeHttp` 自动暴露 `hybridMode`、`runtimeLabel`、`loadedNeoForgeMods` 与 `loadedFabricMods`。
+2. **自研跨加载器兼容层 (`com.voxelhaven.compat`)**
    - 统一抽象：`IPlatformHelper` / `IRegistryHelper` / `INetworkHelper` / `IEventHelper` / `IClientHelper`
    - 基于 Java `ServiceLoader` 实现零额外依赖的双端自动装配，一份核心源码同时编译出 `voxelhaven-fabric-1.21.1-1.0.0.jar` 与 `voxelhaven-neoforge-1.21.1-1.0.0.jar`。
-2. **复古像素定制客户端与玩法**
+3. **复古像素定制客户端与玩法**
    - **4 套实时切换主题**：经典橡木 / 深板岩夜色 / 琥珀锻炉 / 翡翠秘境（游戏内、Web 后台、Tauri 启动器三端配色同源）。
    - **自定义主菜单 (`VoxelTitleScreen`)**、**增强 HUD (`H`)**、**个性工坊 (`K`)**。
    - **原创 Vanilla+ 内容**：传送界碑、星晶矿石、回城罗盘、星晶碎片、星辉镐与星币/称号/家园指令 (`/vh`)。
    - **可插拔模组套件**：连锁采集 (`vein_miner`)、死亡墓碑 (`death_grave`)、一键整理/随身工作台 (`quick_tools`)、像素血条/耐久警示 (`pixel_ambience`)。
-3. **Web 管理后台 + Yggdrasil 外置登录/皮肤站 + 分发中心**
+4. **Web 管理后台 + Yggdrasil 外置登录/皮肤站 + Hybrid 分发中心**
    - 实时 TPS/MSPT/内存监控、WebSocket 控制台、玩家/界碑管理、模组策略热切换。
    - 完整实现 Authlib-Injector / Yggdrasil 协议（自动生成 4096 位 RSA 密钥对签名皮肤与披风）。
-   - 自动扫描双端 Gradle 产物并生成带 **SHA-256 校验**的 Fabric / NeoForge 分发清单。
-4. **Tauri v2 + Rust 专属跨加载器启动器**
-   - 独立纯 Rust 核心 Crate `voxelhaven-launcher-core`（含 SHA-256 增量同步、Minecraft 离线 UUID v3、Yggdrasil 登录、G1GC / Authlib-Injector JVM 指令构建器与无头 CLI `vh-launcher-cli`）。
+   - 支持 **Hybrid / NeoForge / Fabric** 三套带 **SHA-256 校验**的分发清单，并提供 `.jar` 上传零依赖自动识别（读取 `fabric.mod.json` / `META-INF/neoforge.mods.toml`）。
+5. **Tauri v2 + Rust 专属跨加载器启动器**
+   - 默认启用 **Hybrid 1.21.1（NeoForge + Fabric 混装）** 模式，独立纯 Rust 核心 Crate `voxelhaven-launcher-core`（含 SHA-256 增量同步、Minecraft 离线 UUID v3、Yggdrasil 登录、G1GC / Authlib-Injector JVM 指令构建器与无头 CLI `vh-launcher-cli`）。
    - Arch/CachyOS Linux 打包原生桌面窗口前需安装：`sudo pacman -S webkit2gtk-4.1`。
-
-## 3 步新增跨加载器自定义模组
-
-1. 在 `mods/common/src/main/java/com/voxelhaven/modules/` 下实现 `IVoxelModule` 接口（可参考 `ExampleCustomModule.java`）。
-2. 在 `ModuleManager.initDefaults()` 中调用 `register(new YourCustomModule());`。
-3. 运行构建命令，Fabric 与 NeoForge 双端自动同时生效：
-   ```bash
-   cd mods && ./gradlew :common:compileJava :fabric:build :neoforge:build
-   ```
 
 ## 快速启动与打包
 
 ```bash
-# 1. 全栈构建（双端 Mod + Web 后台 + Tauri 前端与 Rust 核心）
+# 1. 下载并缓存 Sinytra Connector + Forgified Fabric API + ConnectorExtras（并部署探针模组）
+./scripts/setup-hybrid-runtime.sh
+
+# 2. 全栈构建（双端 Mod + Fabric Probe + Web 后台 + Tauri 前端与 Rust 核心）
 ./scripts/build-all.sh
 
-# 2. 启动 Web 管理后台 (:3800)
+# 3. 启动 Web 管理后台 (:3800)
 ./scripts/dev-start.sh
 
-# 3. 运行或打包 Tauri v2 桌面启动器（Linux 需先安装 webkit2gtk-4.1）
-cd launcher && npm run tauri dev
-# 或打包原生安装包: npm run tauri build
+# 4. 打包 Hybrid 双核服务端发行目录（或 fabric / neoforge）
+./scripts/package-server.sh hybrid
 
-# 4. 打包服务端发行目录 (fabric 或 neoforge)
-./scripts/package-server.sh fabric
-./scripts/package-server.sh neoforge
+# 5. 运行双核服务端/客户端开发联调
+cd mods && ./gradlew :neoforge:runHybridServer --no-daemon
+cd mods && ./gradlew :neoforge:runHybridClient --no-daemon
+
+# 6. 执行全链路桥接 E2E 验证（含 /vhfabric 纯 Fabric 指令与混合模组识别）
+node scripts/verify-live-bridge.mjs --expected-loader NeoForge --expect-hybrid
 ```
 
 ## 默认测试账号与 CLI 示例
@@ -71,7 +71,7 @@ cd launcher && npm run tauri dev
 - Web 皮肤站 / Yggdrasil 默认管理员：`SteveAdmin` / `voxelhaven123`
 - 原生 Rust CLI 示例：
   ```bash
-  launcher/src-tauri/target/debug/vh-launcher-cli status --loader fabric
-  launcher/src-tauri/target/debug/vh-launcher-cli sync --loader neoforge --instance-dir /tmp/vh-nf
-  launcher/src-tauri/target/debug/vh-launcher-cli launch --loader fabric --mode yggdrasil --user SteveAdmin
+  launcher/src-tauri/target/debug/vh-launcher-cli status --loader hybrid
+  launcher/src-tauri/target/debug/vh-launcher-cli sync --loader hybrid --instance-dir /tmp/vh-hybrid
+  launcher/src-tauri/target/debug/vh-launcher-cli launch --loader hybrid --mode yggdrasil --user SteveAdmin
   ```
