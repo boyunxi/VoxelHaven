@@ -429,8 +429,21 @@ function broadcastConsole(entry: { ts: string; level: string; message: string })
   }
 }
 
-wss.on('connection', (ws) => {
-  ws.send(JSON.stringify({ type: 'snapshot', payload: demoLogs.slice(-60) }));
+wss.on('connection', async (ws) => {
+  const [liveLogs, liveStatus] = await Promise.all([
+    bridgeFetch('/api/logs'),
+    bridgeFetch('/api/status'),
+  ]);
+  const snapshotLogs =
+    liveLogs.ok && Array.isArray(liveLogs.data?.logs)
+      ? liveLogs.data.logs.slice(-60)
+      : demoLogs.slice(-60);
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'snapshot', payload: snapshotLogs }));
+  }
+  if (liveStatus.ok && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'status', payload: { ...liveStatus.data, demoMode: false } }));
+  }
 });
 
 // Periodic telemetry tick broadcast
