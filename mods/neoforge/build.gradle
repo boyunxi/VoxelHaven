@@ -12,9 +12,11 @@ neoForge {
         }
         client {
             client()
+            gameDirectory = project.file('runs/client')
         }
         server {
             server()
+            gameDirectory = project.file('runs/server')
         }
     }
     mods {
