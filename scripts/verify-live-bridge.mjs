@@ -6,6 +6,7 @@ function parseArgs(argv) {
     panelUrl: 'http://127.0.0.1:3800',
     bridgeUrl: 'http://127.0.0.1:25580',
     expectedLoader: '',
+    expectHybrid: false,
   };
   for (let i = 2; i < argv.length; i += 1) {
     const key = argv[i];
@@ -19,10 +20,12 @@ function parseArgs(argv) {
     } else if (key === '--expected-loader' && val) {
       args.expectedLoader = val;
       i += 1;
+    } else if (key === '--expect-hybrid') {
+      args.expectHybrid = true;
     }
   }
   if (!args.expectedLoader) {
-    throw new Error('Usage: node scripts/verify-live-bridge.mjs --expected-loader <Fabric|NeoForge> [--panel-url URL] [--bridge-url URL]');
+    throw new Error('Usage: node scripts/verify-live-bridge.mjs --expected-loader <Fabric|NeoForge> [--expect-hybrid] [--panel-url URL] [--bridge-url URL]');
   }
   return args;
 }
@@ -112,7 +115,7 @@ function verifyWebSocket(panelUrl, expectedLoader) {
 }
 
 async function run() {
-  const { panelUrl, bridgeUrl, expectedLoader } = parseArgs(process.argv);
+  const { panelUrl, bridgeUrl, expectedLoader, expectHybrid } = parseArgs(process.argv);
   const passed = [];
   const check = (label) => {
     passed.push(label);
@@ -135,6 +138,20 @@ async function run() {
   assert.ok(typeof st.tps === 'number' && st.tps > 0 && st.tps <= 20, `Invalid TPS: ${st.tps}`);
   assert.ok(typeof st.mspt === 'number' && st.mspt >= 0 && st.mspt < 45, `Expected real MSPT < 45ms, got ${st.mspt}`);
   check(`Live bridge status (${st.loader} 1.21.1, TPS=${st.tps}, MSPT=${st.mspt}ms)`);
+
+  if (expectHybrid) {
+    assert.equal(st.hybridMode, true, 'status.hybridMode must be true in hybrid mode');
+    assert.equal(st.hybridEngine, 'Sinytra Connector', 'status.hybridEngine must be Sinytra Connector');
+    assert.ok(
+      Array.isArray(st.loadedNeoForgeMods) && st.loadedNeoForgeMods.includes('voxelhaven'),
+      `loadedNeoForgeMods must include voxelhaven, got: ${JSON.stringify(st.loadedNeoForgeMods)}`,
+    );
+    assert.ok(
+      Array.isArray(st.loadedFabricMods) && st.loadedFabricMods.includes('voxelhaven_fabric_probe'),
+      `loadedFabricMods must include voxelhaven_fabric_probe, got: ${JSON.stringify(st.loadedFabricMods)}`,
+    );
+    check(`Hybrid dual-loader confirmed (NeoForge=${JSON.stringify(st.loadedNeoForgeMods)}, Fabric=${JSON.stringify(st.loadedFabricMods)})`);
+  }
 
   // 3. Players
   const playersResp = await fetchJson(`${panelUrl}/api/bridge/players`);
@@ -186,6 +203,22 @@ async function run() {
   }
   check('Commands /vh modules and /vh waystones returned non-empty output');
 
+  if (expectHybrid) {
+    const fbCmd = await fetchJson(`${panelUrl}/api/bridge/command`, {
+      method: 'POST',
+      body: JSON.stringify({ command: 'vhfabric' }),
+    });
+    assert.equal(fbCmd.status, 200);
+    assert.equal(fbCmd.json.demoMode, false);
+    assert.equal(fbCmd.json.ok, true);
+    const fbOut = (fbCmd.json.output || []).join('\n');
+    assert.ok(
+      fbOut.includes('Pure Fabric 1.21.1 mod is running live alongside NeoForge!'),
+      `Unexpected /vhfabric output: ${fbOut}`,
+    );
+    check('Pure Fabric probe command /vhfabric executed inside NeoForge Hybrid server');
+  }
+
   // 8. Toggle example_template true -> verify -> false -> verify
   const toggleOn = await fetchJson(`${panelUrl}/api/bridge/modules/toggle`, {
     method: 'POST',
@@ -227,7 +260,7 @@ async function run() {
   await verifyWebSocket(panelUrl, expectedLoader);
   check('WebSocket /ws/console delivers live snapshot logs and live status tick');
 
-  console.log(`\nALL ${passed.length}/10 LIVE BRIDGE CHECKS PASSED for ${expectedLoader}!`);
+  console.log(`\nALL ${passed.length}/${passed.length} LIVE BRIDGE CHECKS PASSED for ${expectHybrid ? 'Hybrid (NeoForge + Fabric)' : expectedLoader}!`);
 }
 
 run().catch((err) => {

@@ -1,24 +1,39 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-LOADER="${1:-fabric}"
-if [[ "$LOADER" != "fabric" && "$LOADER" != "neoforge" ]]; then
-  echo "用法: $0 <fabric|neoforge>"
+LOADER="${1:-hybrid}"
+if [[ "$LOADER" != "hybrid" && "$LOADER" != "fabric" && "$LOADER" != "neoforge" ]]; then
+  echo "用法: $0 <hybrid|fabric|neoforge>"
   exit 1
 fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/dist/server-$LOADER"
-JAR_SRC="$(ls "$ROOT/mods/$LOADER/build/libs"/voxelhaven-${LOADER}-1.21.1-*.jar 2>/dev/null | grep -vE -- '-(sources|dev|javadoc)\.jar$' | head -n 1 || true)"
+if [[ "$LOADER" == "hybrid" ]]; then
+  JAR_SRC="$(ls "$ROOT/mods/neoforge/build/libs"/voxelhaven-neoforge-1.21.1-*.jar 2>/dev/null | grep -vE -- '-(sources|dev|javadoc)\.jar$' | head -n 1 || true)"
+else
+  JAR_SRC="$(ls "$ROOT/mods/$LOADER/build/libs"/voxelhaven-${LOADER}-1.21.1-*.jar 2>/dev/null | grep -vE -- '-(sources|dev|javadoc)\.jar$' | head -n 1 || true)"
+fi
 
 if [[ -z "$JAR_SRC" || ! -f "$JAR_SRC" ]]; then
-  echo "❌ 未找到 $LOADER 编译产物，请先运行 ./scripts/build-all.sh 或 ./gradlew :$LOADER:build"
+  echo "❌ 未找到 $LOADER 编译产物，请先运行 ./scripts/build-all.sh"
   exit 1
 fi
 
 rm -rf "$OUT"
 mkdir -p "$OUT/mods" "$OUT/config"
 cp "$JAR_SRC" "$OUT/mods/"
+
+if [[ "$LOADER" == "hybrid" ]]; then
+  if [[ ! -d "$ROOT/dist/hybrid-runtime" ]] || [[ -z "$(ls "$ROOT/dist/hybrid-runtime"/*.jar 2>/dev/null || true)" ]]; then
+    bash "$ROOT/scripts/setup-hybrid-runtime.sh"
+  fi
+  cp -f "$ROOT/dist/hybrid-runtime"/*.jar "$OUT/mods/"
+  PROBE_JAR="$(ls "$ROOT/mods/fabric-probe/build/libs"/voxelhaven-fabric-probe-1.21.1-*.jar 2>/dev/null | grep -vE -- '-(sources|dev|javadoc)\.jar$' | head -n 1 || true)"
+  if [[ -n "$PROBE_JAR" && -f "$PROBE_JAR" ]]; then
+    cp -f "$PROBE_JAR" "$OUT/mods/"
+  fi
+fi
 
 cat > "$OUT/config/voxelhaven.json" <<'EOF'
 {
@@ -88,7 +103,25 @@ java -Xms2G -Xmx%MEM% -XX:+UseG1GC -jar server.jar nogui
 pause
 EOF
 
-cat > "$OUT/README-DEPLOY.md" <<EOF
+if [[ "$LOADER" == "hybrid" ]]; then
+  cat > "$OUT/README-DEPLOY.md" <<EOF
+# VoxelHaven 体素秘境 (Hybrid · NeoForge + Fabric 1.21.1) 服务端部署说明
+
+本发行包基于 **NeoForge 1.21.1 + Sinytra Connector + Forgified Fabric API**，支持在**同一个服务端进程内同时加载 NeoForge 与 Fabric 模组**。
+
+1. 将官方 \`NeoForge 1.21.1\` 服务端核心命名为 \`server.jar\` 放入本目录。
+2. \`mods/\` 目录已内置：
+   - \`connector-*\`（Sinytra Connector 双核转译引擎）
+   - \`forgified-fabric-api-*\`（Fabric API 兼容实现）
+   - \`ConnectorExtras-*\`（跨生态增强桥接）
+   - \`voxelhaven-neoforge-1.21.1-*.jar\`（VoxelHaven 核心模组）
+   - \`voxelhaven-fabric-probe-1.21.1-*.jar\`（纯 Fabric 探针模组，可按需保留或移除）
+3. 你可以直接把任意 **NeoForge 1.21.1 \`.jar\`** 和 **Fabric 1.21.1 \`.jar\`** 模组同时放入 \`mods/\` 目录。
+4. 运行 \`./start.sh\`（Linux/macOS）或 \`start.bat\`（Windows）启动服务端；如需同步给客户端，请配合 Tauri 启动器的 **HYBRID 1.21.1** 模式。
+5. 内置桥接接口默认监听 \`http://127.0.0.1:25580\`，请在 Web 管理后台填写相同 \`bridgeToken\` 连接。
+EOF
+else
+  cat > "$OUT/README-DEPLOY.md" <<EOF
 # VoxelHaven 体素秘境 (${LOADER} 1.21.1) 服务端部署说明
 
 1. 将官方 \`${LOADER}\` 1.21.1 服务端核心命名为 \`server.jar\` 放入本目录。
@@ -97,6 +130,7 @@ cat > "$OUT/README-DEPLOY.md" <<EOF
 4. 运行 \`./start.sh\`（Linux/macOS）或 \`start.bat\`（Windows）启动服务端。
 5. 内置桥接接口默认监听 \`http://127.0.0.1:25580\`，请在 Web 管理后台填相同 Token 连接。
 EOF
+fi
 
 echo "✅ 已打包服务端发行目录: $OUT"
 ls -la "$OUT" "$OUT/mods"

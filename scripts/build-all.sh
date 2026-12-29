@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-echo "==> [1/3] 构建 Fabric + NeoForge 双端定制模组 (1.21.1)..."
-(cd "$ROOT/mods" && ./gradlew :common:compileJava :fabric:build :neoforge:build --no-daemon)
+echo "==> [1/3] 构建 Fabric + NeoForge + Fabric Probe 双核模组 (1.21.1)..."
+(cd "$ROOT/mods" && ./gradlew :common:compileJava :fabric:build :fabric-probe:build :neoforge:build --no-daemon)
 
 echo "==> [2/3] 构建 Web 管理后台与外置登录/皮肤站..."
 (cd "$ROOT/web-panel/server" && npm install --no-audit --no-fund && npm run build)
