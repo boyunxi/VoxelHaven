@@ -1,0 +1,29 @@
+# Gradle / Java
+.gradle/
+**/build/
+**/runs/
+**/.idea/
+*.iml
+*.ipr
+*.iws
+**/out/
+**/.settings/
+**/.classpath
+**/.project
+
+# Node / Web
+**/node_modules/
+**/dist/
+**/.vite/
+npm-debug.log*
+pnpm-debug.log*
+
+# Runtime / Local state
+web-panel/server/data/runtime/
+web-panel/server/data/uploads/
+web-panel/server/data/store.json
+web-panel/server/data/keys/
+launcher/data/
+*.log
+.DS_Store
+Thumbs.db
