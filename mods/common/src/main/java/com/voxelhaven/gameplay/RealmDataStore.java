@@ -1,0 +1,231 @@
+package com.voxelhaven.gameplay;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.voxelhaven.VoxelHavenConstants;
+import com.voxelhaven.config.VoxelHavenConfig;
+import com.voxelhaven.network.SyncProfilePayload;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtIo;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.storage.LevelResource;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+public class RealmDataStore {
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
+
+    public static class PlayerRecord {
+        public String uuid;
+        public String name;
+        public int starCoins;
+        public String title;
+        public String homeDim;
+        public int homeX;
+        public int homeY;
+        public int homeZ;
+        public boolean hasHome;
+        public long lastSeenEpochMs;
+    }
+
+    public static class WaystoneRecord {
+        public String name;
+        public String ownerUuid;
+        public String dimension;
+        public int x;
+        public int y;
+        public int z;
+        public long createdAtEpochMs;
+    }
+
+    public static class GraveRecord {
+        public String id;
+        public String playerUuid;
+        public String dimension;
+        public int x;
+        public int y;
+        public int z;
+        public long createdAtEpochMs;
+        public List<String> serializedItems = new ArrayList<>();
+    }
+
+    public static class RealmState {
+        public Map<String, PlayerRecord> players = new LinkedHashMap<>();
+        public Map<String, WaystoneRecord> waystones = new LinkedHashMap<>();
+        public Map<String, GraveRecord> graves = new LinkedHashMap<>();
+    }
+
+    private final Path filePath;
+    private RealmState state = new RealmState();
+
+    public RealmDataStore(MinecraftServer server) {
+        this.filePath = server.getWorldPath(LevelResource.ROOT).resolve("voxelhaven_realm.json");
+        load();
+    }
+
+    public synchronized void load() {
+        if (Files.exists(filePath)) {
+            try {
+                String json = Files.readString(filePath, StandardCharsets.UTF_8);
+                RealmState loaded = GSON.fromJson(json, RealmState.class);
+                if (loaded != null) {
+                    if (loaded.players == null) loaded.players = new LinkedHashMap<>();
+                    if (loaded.waystones == null) loaded.waystones = new LinkedHashMap<>();
+                    if (loaded.graves == null) loaded.graves = new LinkedHashMap<>();
+                    this.state = loaded;
+                }
+            } catch (Exception e) {
+                VoxelHavenConstants.LOG.warn("Failed to load realm data from {}: {}", filePath, e.getMessage());
+                this.state = new RealmState();
+            }
+        } else {
+            this.state = new RealmState();
+            save();
+        }
+    }
+
+    public synchronized void save() {
+        try {
+            Files.createDirectories(filePath.getParent());
+            Files.writeString(filePath, GSON.toJson(state), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            VoxelHavenConstants.LOG.error("Failed to save realm data to {}: {}", filePath, e.getMessage());
+        }
+    }
+
+    public synchronized PlayerRecord getOrCreatePlayer(ServerPlayer player) {
+        String key = player.getUUID().toString();
+        PlayerRecord rec = state.players.get(key);
+        if (rec == null) {
+            rec = new PlayerRecord();
+            rec.uuid = key;
+            rec.name = player.getGameProfile().getName();
+            rec.starCoins = VoxelHavenConfig.get().startingCoins;
+            rec.title = "初来乍到";
+            rec.lastSeenEpochMs = System.currentTimeMillis();
+            state.players.put(key, rec);
+            save();
+        } else {
+            rec.name = player.getGameProfile().getName();
+            rec.lastSeenEpochMs = System.currentTimeMillis();
+        }
+        return rec;
+    }
+
+    public synchronized Optional<PlayerRecord> findPlayerByUuid(UUID uuid) {
+        return Optional.ofNullable(state.players.get(uuid.toString()));
+    }
+
+    public synchronized Collection<PlayerRecord> getAllPlayers() {
+        return Collections.unmodifiableList(new ArrayList<>(state.players.values()));
+    }
+
+    public synchronized WaystoneRecord addOrUpdateWaystone(String name, String ownerUuid, String dimension, BlockPos pos) {
+        WaystoneRecord rec = new WaystoneRecord();
+        rec.name = name;
+        rec.ownerUuid = ownerUuid;
+        rec.dimension = dimension;
+        rec.x = pos.getX();
+        rec.y = pos.getY();
+        rec.z = pos.getZ();
+        rec.createdAtEpochMs = System.currentTimeMillis();
+        state.waystones.put(name, rec);
+        save();
+        return rec;
+    }
+
+    public synchronized void removeWaystoneAt(String dimension, BlockPos pos) {
+        boolean removed = state.waystones.values().removeIf(w ->
+                w.dimension.equals(dimension) && w.x == pos.getX() && w.y == pos.getY() && w.z == pos.getZ());
+        if (removed) {
+            save();
+        }
+    }
+
+    public synchronized Optional<WaystoneRecord> getWaystone(String name) {
+        return Optional.ofNullable(state.waystones.get(name));
+    }
+
+    public synchronized List<WaystoneRecord> getAllWaystones() {
+        return new ArrayList<>(state.waystones.values());
+    }
+
+    public synchronized List<SyncProfilePayload.WaystoneEntry> toNetworkWaystones() {
+        List<SyncProfilePayload.WaystoneEntry> list = new ArrayList<>();
+        for (WaystoneRecord w : state.waystones.values()) {
+            list.add(new SyncProfilePayload.WaystoneEntry(w.name, w.dimension, w.x, w.y, w.z));
+        }
+        return list;
+    }
+
+    public synchronized GraveRecord saveGrave(ServerPlayer player, List<ItemStack> stacks, HolderLookup.Provider provider) {
+        GraveRecord grave = new GraveRecord();
+        grave.id = UUID.randomUUID().toString().substring(0, 8);
+        grave.playerUuid = player.getUUID().toString();
+        grave.dimension = player.level().dimension().location().toString();
+        BlockPos pos = player.blockPosition();
+        grave.x = pos.getX();
+        grave.y = pos.getY();
+        grave.z = pos.getZ();
+        grave.createdAtEpochMs = System.currentTimeMillis();
+        for (ItemStack stack : stacks) {
+            if (!stack.isEmpty()) {
+                try {
+                    CompoundTag tag = (CompoundTag) stack.save(provider);
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    NbtIo.writeCompressed(tag, baos);
+                    grave.serializedItems.add(Base64.getEncoder().encodeToString(baos.toByteArray()));
+                } catch (Exception e) {
+                    VoxelHavenConstants.LOG.warn("Failed to serialize grave item: {}", e.getMessage());
+                }
+            }
+        }
+        state.graves.put(grave.playerUuid, grave);
+        save();
+        return grave;
+    }
+
+    public synchronized Optional<GraveRecord> takeGrave(UUID playerUuid) {
+        GraveRecord grave = state.graves.remove(playerUuid.toString());
+        if (grave != null) {
+            save();
+        }
+        return Optional.ofNullable(grave);
+    }
+
+    public synchronized Optional<GraveRecord> peekGrave(UUID playerUuid) {
+        return Optional.ofNullable(state.graves.get(playerUuid.toString()));
+    }
+
+    public static List<ItemStack> deserializeItems(GraveRecord grave, HolderLookup.Provider provider) {
+        List<ItemStack> result = new ArrayList<>();
+        for (String encoded : grave.serializedItems) {
+            try {
+                byte[] bytes = Base64.getDecoder().decode(encoded);
+                CompoundTag tag = NbtIo.readCompressed(new ByteArrayInputStream(bytes), net.minecraft.nbt.NbtAccounter.unlimitedHeap());
+                ItemStack.parse(provider, tag).ifPresent(result::add);
+            } catch (Exception e) {
+                VoxelHavenConstants.LOG.warn("Failed to deserialize grave item: {}", e.getMessage());
+            }
+        }
+        return result;
+    }
+}

@@ -1,0 +1,297 @@
+package com.voxelhaven.bridge;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonObject;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import com.voxelhaven.VoxelHavenCommon;
+import com.voxelhaven.VoxelHavenConstants;
+import com.voxelhaven.compat.PlatformServices;
+import com.voxelhaven.config.VoxelHavenConfig;
+import com.voxelhaven.gameplay.RealmDataStore;
+import com.voxelhaven.modules.IVoxelModule;
+import com.voxelhaven.modules.ModuleManager;
+import net.minecraft.commands.CommandSource;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+public class ServerBridgeHttp {
+    private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
+    private static final int MAX_LOGS = 200;
+
+    private final MinecraftServer server;
+    private final Deque<Map<String, Object>> logs = new ArrayDeque<>();
+    private final double[] tickSamplesMs = new double[20];
+    private int tickCursor = 0;
+    private long lastTickNanos = System.nanoTime();
+    private volatile double lastMspt = 12.0;
+    private volatile double lastTps = 20.0;
+    private HttpServer httpServer;
+
+    public ServerBridgeHttp(MinecraftServer server) {
+        this.server = server;
+    }
+
+    public void start() {
+        VoxelHavenConfig cfg = VoxelHavenConfig.get();
+        if (!cfg.bridgeEnabled) {
+            return;
+        }
+        try {
+            InetSocketAddress addr = new InetSocketAddress(cfg.bridgeHost, cfg.bridgePort);
+            httpServer = HttpServer.create(addr, 0);
+            httpServer.createContext("/api/status", ex -> handleAuth(ex, this::handleStatus));
+            httpServer.createContext("/api/players", ex -> handleAuth(ex, this::handlePlayers));
+            httpServer.createContext("/api/waystones", ex -> handleAuth(ex, this::handleWaystones));
+            httpServer.createContext("/api/modules", ex -> handleAuth(ex, this::handleModules));
+            httpServer.createContext("/api/modules/toggle", ex -> handleAuth(ex, this::handleModuleToggle));
+            httpServer.createContext("/api/command", ex -> handleAuth(ex, this::handleCommand));
+            httpServer.createContext("/api/logs", ex -> handleAuth(ex, this::handleLogs));
+            httpServer.setExecutor(Executors.newFixedThreadPool(2, r -> {
+                Thread t = new Thread(r, "VoxelHaven-Bridge");
+                t.setDaemon(true);
+                return t;
+            }));
+            httpServer.start();
+            appendLog("INFO", "ServerBridge HTTP started on http://" + cfg.bridgeHost + ":" + cfg.bridgePort + " (" + PlatformServices.PLATFORM.getPlatformName() + ")");
+            VoxelHavenConstants.LOG.info("VoxelHaven ServerBridge listening on {}:{}", cfg.bridgeHost, cfg.bridgePort);
+        } catch (IOException e) {
+            VoxelHavenConstants.LOG.warn("Could not start VoxelHaven ServerBridge on {}:{}: {}", cfg.bridgeHost, cfg.bridgePort, e.getMessage());
+        }
+    }
+
+    public void stop() {
+        if (httpServer != null) {
+            httpServer.stop(0);
+            httpServer = null;
+            appendLog("INFO", "ServerBridge HTTP stopped");
+        }
+    }
+
+    public void onServerTick() {
+        long now = System.nanoTime();
+        double deltaMs = (now - lastTickNanos) / 1_000_000.0;
+        lastTickNanos = now;
+        if (deltaMs > 0 && deltaMs < 10_000) {
+            tickSamplesMs[tickCursor] = deltaMs;
+            tickCursor = (tickCursor + 1) % tickSamplesMs.length;
+            double sum = 0;
+            int count = 0;
+            for (double v : tickSamplesMs) {
+                if (v > 0) {
+                    sum += v;
+                    count++;
+                }
+            }
+            if (count > 0) {
+                double avg = sum / count;
+                lastMspt = Math.round(avg * 100.0) / 100.0;
+                lastTps = Math.min(20.0, Math.round((1000.0 / Math.max(50.0, avg)) * 100.0) / 100.0);
+            }
+        }
+    }
+
+    public synchronized void appendLog(String level, String message) {
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("ts", Instant.now().toString());
+        entry.put("level", level);
+        entry.put("message", message);
+        logs.addLast(entry);
+        while (logs.size() > MAX_LOGS) {
+            logs.removeFirst();
+        }
+    }
+
+    @FunctionalInterface
+    private interface Handler {
+        void handle(HttpExchange exchange) throws IOException;
+    }
+
+    private void handleAuth(HttpExchange exchange, Handler handler) throws IOException {
+        String expected = "Bearer " + VoxelHavenConfig.get().bridgeToken;
+        String auth = exchange.getRequestHeaders().getFirst("Authorization");
+        if (auth == null || !auth.equals(expected)) {
+            sendJson(exchange, 401, Map.of("error", "Unauthorized"));
+            return;
+        }
+        try {
+            handler.handle(exchange);
+        } catch (Exception e) {
+            sendJson(exchange, 500, Map.of("error", e.getMessage() != null ? e.getMessage() : "Internal error"));
+        }
+    }
+
+    private void handleStatus(HttpExchange ex) throws IOException {
+        Runtime rt = Runtime.getRuntime();
+        long usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024);
+        long maxMb = rt.maxMemory() / (1024 * 1024);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("online", true);
+        body.put("brand", VoxelHavenConstants.DISPLAY_NAME);
+        body.put("loader", PlatformServices.PLATFORM.getPlatformName());
+        body.put("minecraftVersion", server.getServerVersion());
+        body.put("modVersion", VoxelHavenConstants.MOD_VERSION);
+        body.put("motd", VoxelHavenConfig.get().motd);
+        body.put("tps", lastTps);
+        body.put("mspt", lastMspt);
+        body.put("memoryUsedMb", usedMb);
+        body.put("memoryMaxMb", maxMb);
+        body.put("playersOnline", server.getPlayerCount());
+        body.put("maxPlayers", server.getMaxPlayers());
+        body.put("activeModules", ModuleManager.getActiveModuleIds());
+        body.put("timestamp", Instant.now().toString());
+        sendJson(ex, 200, body);
+    }
+
+    private void handlePlayers(HttpExchange ex) throws IOException {
+        RealmDataStore store = VoxelHavenCommon.getDataStore();
+        List<Map<String, Object>> result = new ArrayList<>();
+        Map<String, ServerPlayer> onlineMap = new LinkedHashMap<>();
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            onlineMap.put(p.getUUID().toString(), p);
+        }
+        if (store != null) {
+            for (RealmDataStore.PlayerRecord rec : store.getAllPlayers()) {
+                Map<String, Object> item = new LinkedHashMap<>();
+                ServerPlayer sp = onlineMap.remove(rec.uuid);
+                item.put("uuid", rec.uuid);
+                item.put("name", rec.name);
+                item.put("title", rec.title);
+                item.put("starCoins", rec.starCoins);
+                item.put("online", sp != null);
+                item.put("ping", sp != null ? sp.connection.latency() : 0);
+                item.put("x", sp != null ? sp.getBlockX() : rec.homeX);
+                item.put("y", sp != null ? sp.getBlockY() : rec.homeY);
+                item.put("z", sp != null ? sp.getBlockZ() : rec.homeZ);
+                item.put("dimension", sp != null ? sp.level().dimension().location().toString() : "minecraft:overworld");
+                result.add(item);
+            }
+        }
+        sendJson(ex, 200, Map.of("players", result));
+    }
+
+    private void handleWaystones(HttpExchange ex) throws IOException {
+        RealmDataStore store = VoxelHavenCommon.getDataStore();
+        sendJson(ex, 200, Map.of("waystones", store != null ? store.getAllWaystones() : List.of()));
+    }
+
+    private void handleModules(HttpExchange ex) throws IOException {
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (IVoxelModule mod : ModuleManager.getAllModules()) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("id", mod.id());
+            item.put("name", mod.displayName());
+            item.put("description", mod.description());
+            item.put("enabled", ModuleManager.isEnabled(mod.id()));
+            list.add(item);
+        }
+        sendJson(ex, 200, Map.of("modules", list));
+    }
+
+    private void handleModuleToggle(HttpExchange ex) throws IOException {
+        if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+            sendJson(ex, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        String raw = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        JsonObject obj = GSON.fromJson(raw, JsonObject.class);
+        String moduleId = obj.get("moduleId").getAsString();
+        boolean enabled = obj.get("enabled").getAsBoolean();
+        boolean ok = ModuleManager.setModuleEnabled(moduleId, enabled);
+        if (!ok) {
+            sendJson(ex, 404, Map.of("error", "Unknown module: " + moduleId));
+            return;
+        }
+        server.execute(() -> VoxelHavenCommon.broadcastSyncToAll(server));
+        appendLog("INFO", "Module " + moduleId + " -> " + (enabled ? "enabled" : "disabled"));
+        sendJson(ex, 200, Map.of("moduleId", moduleId, "enabled", enabled));
+    }
+
+    private void handleCommand(HttpExchange ex) throws IOException {
+        if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+            sendJson(ex, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        String raw = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        JsonObject obj = GSON.fromJson(raw, JsonObject.class);
+        String cmd = obj.get("command").getAsString().trim();
+        if (cmd.startsWith("/")) {
+            cmd = cmd.substring(1);
+        }
+        String finalCmd = cmd;
+        CompletableFuture<List<String>> future = new CompletableFuture<>();
+        server.execute(() -> {
+            List<String> lines = new ArrayList<>();
+            CommandSource capture = new CommandSource() {
+                @Override
+                public void sendSystemMessage(Component component) {
+                    lines.add(component.getString());
+                }
+
+                @Override
+                public boolean acceptsSuccess() {
+                    return true;
+                }
+
+                @Override
+                public boolean acceptsFailure() {
+                    return true;
+                }
+
+                @Override
+                public boolean shouldInformAdmins() {
+                    return false;
+                }
+            };
+            CommandSourceStack stack = server.createCommandSourceStack().withSource(capture);
+            try {
+                server.getCommands().performPrefixedCommand(stack, finalCmd);
+            } catch (Exception e) {
+                lines.add("Error: " + e.getMessage());
+            }
+            future.complete(lines);
+        });
+        try {
+            List<String> output = future.get(5, TimeUnit.SECONDS);
+            appendLog("CMD", "/" + finalCmd + (output.isEmpty() ? "" : " -> " + String.join(" | ", output)));
+            sendJson(ex, 200, Map.of("command", finalCmd, "output", output));
+        } catch (Exception e) {
+            sendJson(ex, 504, Map.of("error", "Command execution timed out"));
+        }
+    }
+
+    private void handleLogs(HttpExchange ex) throws IOException {
+        List<Map<String, Object>> snapshot;
+        synchronized (this) {
+            snapshot = new ArrayList<>(logs);
+        }
+        sendJson(ex, 200, Map.of("logs", snapshot));
+    }
+
+    private void sendJson(HttpExchange ex, int status, Object payload) throws IOException {
+        byte[] bytes = GSON.toJson(payload).getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        ex.sendResponseHeaders(status, bytes.length);
+        try (OutputStream os = ex.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+}

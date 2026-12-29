@@ -1,0 +1,20 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "SGS",
+    "ECE",
+    "OOO"
+  ],
+  "key": {
+    "S": { "item": "voxelhaven:star_shard" },
+    "G": { "item": "minecraft:gold_ingot" },
+    "E": { "item": "minecraft:ender_pearl" },
+    "C": { "item": "minecraft:lodestone" },
+    "O": { "item": "minecraft:crying_obsidian" }
+  },
+  "result": {
+    "id": "voxelhaven:waystone",
+    "count": 1
+  }
+}

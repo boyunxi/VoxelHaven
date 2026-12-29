@@ -1,0 +1,13 @@
+{
+  "itemGroup.voxelhaven.main": "VoxelHaven",
+  "block.voxelhaven.waystone": "Waystone",
+  "block.voxelhaven.star_crystal_ore": "Star Crystal Ore",
+  "item.voxelhaven.return_compass": "Return Compass",
+  "item.voxelhaven.star_shard": "Star Shard",
+  "item.voxelhaven.starlight_pickaxe": "Starlight Pickaxe",
+  "category.voxelhaven": "VoxelHaven",
+  "key.voxelhaven.workshop": "Open Workshop Settings",
+  "key.voxelhaven.toggle_hud": "Toggle Enhanced HUD",
+  "key.voxelhaven.sort_inventory": "Quick Sort Inventory",
+  "key.voxelhaven.pocket_workbench": "Open Pocket Workbench"
+}

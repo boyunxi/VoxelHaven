@@ -1,0 +1,13 @@
+{
+  "itemGroup.voxelhaven.main": "体素秘境 · VoxelHaven",
+  "block.voxelhaven.waystone": "传送界碑",
+  "block.voxelhaven.star_crystal_ore": "星晶矿石",
+  "item.voxelhaven.return_compass": "回城罗盘",
+  "item.voxelhaven.star_shard": "星晶碎片",
+  "item.voxelhaven.starlight_pickaxe": "星辉镐",
+  "category.voxelhaven": "VoxelHaven 体素秘境",
+  "key.voxelhaven.workshop": "打开个性工坊",
+  "key.voxelhaven.toggle_hud": "切换增强 HUD",
+  "key.voxelhaven.sort_inventory": "一键整理背包",
+  "key.voxelhaven.pocket_workbench": "打开随身工作台"
+}

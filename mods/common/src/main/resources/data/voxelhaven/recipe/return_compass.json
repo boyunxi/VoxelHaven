@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    " S ",
+    "SCS",
+    " E "
+  ],
+  "key": {
+    "S": { "item": "voxelhaven:star_shard" },
+    "C": { "item": "minecraft:compass" },
+    "E": { "item": "minecraft:ender_pearl" }
+  },
+  "result": {
+    "id": "voxelhaven:return_compass",
+    "count": 1
+  }
+}
