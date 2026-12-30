@@ -1,11 +1,54 @@
 import crypto from 'node:crypto';
 import type { Request, Response } from 'express';
 import { Router } from 'express';
-import { AccountRecord, ensureRsaKeys, getStore, saveStore, verifyPassword } from './store.js';
+import {
+  AccountRecord,
+  ensureRsaKeys,
+  findAccountByAuthToken,
+  findAccountById,
+  findAccountByIdentity,
+  findAccountByUsername,
+  findAccountByUuidNoDash,
+  findTokenByAccessToken,
+  getStore,
+  isAccessTokenValid,
+  saveStore,
+  verifyPasswordAsync,
+} from './store.js';
 
 export const yggdrasilRouter = Router();
 
-function buildProfileResponse(acc: AccountRecord, unsigned: boolean, baseUrl: string) {
+export interface ProfileResponse {
+  id: string;
+  name: string;
+  properties: Array<{ name: string; value: string; signature?: string }>;
+}
+
+const profileResponseCache = new Map<string, ProfileResponse>();
+const PROFILE_CACHE_MAX = 512;
+
+/**
+ * RSA-4096 signing is the most expensive part of Yggdrasil profile responses, and the signed
+ * texture payload only changes when the account's skin/cape/version/baseUrl changes. Cache the
+ * finished response so repeated profile fetches skip both JSON signing and disk key reads.
+ */
+function buildProfileResponse(acc: AccountRecord, unsigned: boolean, baseUrl: string): ProfileResponse {
+  const cacheKey = [
+    acc.id,
+    acc.username,
+    acc.uuidNoDash,
+    acc.version || 1,
+    acc.skinHash || '',
+    acc.skinModel || 'default',
+    acc.capeHash || '',
+    unsigned ? 'unsigned' : 'signed',
+    baseUrl,
+  ].join('|');
+  const cached = profileResponseCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   const texturesPayload: {
     timestamp: number;
     profileId: string;
@@ -39,11 +82,16 @@ function buildProfileResponse(acc: AccountRecord, unsigned: boolean, baseUrl: st
     prop.signature = signer.sign(privateKey, 'base64');
   }
 
-  return {
+  const response: ProfileResponse = {
     id: acc.uuidNoDash,
     name: acc.username,
     properties: [prop],
   };
+  if (profileResponseCache.size >= PROFILE_CACHE_MAX) {
+    profileResponseCache.clear();
+  }
+  profileResponseCache.set(cacheKey, response);
+  return response;
 }
 
 function getBaseUrl(req: Request): string {
@@ -73,13 +121,8 @@ yggdrasilRouter.get('/', (_req: Request, res: Response) => {
 });
 
 export function findAccountByLogin(store: ReturnType<typeof getStore>, identifier: string): AccountRecord | undefined {
-  const needle = identifier.trim().toLowerCase();
-  if (!needle) return undefined;
-  return store.accounts.find(
-    (a) =>
-      a.username.toLowerCase() === needle ||
-      (a.displayName && a.displayName.toLowerCase() === needle),
-  );
+  void store;
+  return findAccountByIdentity(identifier);
 }
 
 export function serializeVoxelHavenAccount(acc: AccountRecord) {
@@ -101,7 +144,7 @@ export function serializeVoxelHavenAccount(acc: AccountRecord) {
 }
 
 // Authenticate
-yggdrasilRouter.post('/authserver/authenticate', (req: Request, res: Response) => {
+yggdrasilRouter.post('/authserver/authenticate', async (req: Request, res: Response) => {
   const { username, password, clientToken, requestUser } = req.body ?? {};
   if (!username || !password) {
     res.status(403).json({
@@ -112,7 +155,7 @@ yggdrasilRouter.post('/authserver/authenticate', (req: Request, res: Response) =
   }
   const store = getStore();
   const acc = findAccountByLogin(store, String(username));
-  if (!acc || !verifyPassword(String(password), acc.passwordHash, acc.passwordSalt)) {
+  if (!acc || !(await verifyPasswordAsync(String(password), acc.passwordHash, acc.passwordSalt))) {
     res.status(403).json({
       error: 'ForbiddenOperationException',
       errorMessage: 'Invalid credentials. Invalid username or password.',
@@ -146,9 +189,7 @@ yggdrasilRouter.post('/authserver/authenticate', (req: Request, res: Response) =
 yggdrasilRouter.post('/authserver/refresh', (req: Request, res: Response) => {
   const { accessToken, clientToken } = req.body ?? {};
   const store = getStore();
-  const token = store.tokens.find(
-    (t) => t.accessToken === accessToken && (!clientToken || t.clientToken === clientToken)
-  );
+  const token = findTokenByAccessToken(String(accessToken || ''), clientToken ? String(clientToken) : undefined);
   if (!token) {
     res.status(403).json({
       error: 'ForbiddenOperationException',
@@ -156,7 +197,7 @@ yggdrasilRouter.post('/authserver/refresh', (req: Request, res: Response) => {
     });
     return;
   }
-  const acc = store.accounts.find((a) => a.id === token.accountId);
+  const acc = findAccountById(token.accountId);
   if (!acc) {
     res.status(403).json({ error: 'ForbiddenOperationException', errorMessage: 'Account not found.' });
     return;
@@ -183,10 +224,7 @@ yggdrasilRouter.post('/authserver/refresh', (req: Request, res: Response) => {
 // Validate
 yggdrasilRouter.post('/authserver/validate', (req: Request, res: Response) => {
   const { accessToken, clientToken } = req.body ?? {};
-  const store = getStore();
-  const ok = store.tokens.some(
-    (t) => t.valid && t.accessToken === accessToken && (!clientToken || t.clientToken === clientToken)
-  );
+  const ok = isAccessTokenValid(String(accessToken || ''), clientToken ? String(clientToken) : undefined);
   if (ok) {
     res.status(204).send();
   } else {
@@ -206,11 +244,11 @@ yggdrasilRouter.post('/authserver/invalidate', (req: Request, res: Response) => 
 });
 
 // Signout
-yggdrasilRouter.post('/authserver/signout', (req: Request, res: Response) => {
+yggdrasilRouter.post('/authserver/signout', async (req: Request, res: Response) => {
   const { username, password } = req.body ?? {};
   const store = getStore();
-  const acc = store.accounts.find((a) => a.username.toLowerCase() === String(username).toLowerCase());
-  if (!acc || !verifyPassword(String(password), acc.passwordHash, acc.passwordSalt)) {
+  const acc = findAccountByUsername(String(username || ''));
+  if (!acc || !(await verifyPasswordAsync(String(password), acc.passwordHash, acc.passwordSalt))) {
     res.status(403).json({ error: 'ForbiddenOperationException', errorMessage: 'Invalid credentials.' });
     return;
   }
@@ -226,21 +264,25 @@ const pendingJoins = new Map<string, { uuidNoDash: string; serverId: string; ts:
 
 yggdrasilRouter.post('/sessionserver/session/minecraft/join', (req: Request, res: Response) => {
   const { accessToken, selectedProfile, serverId } = req.body ?? {};
-  const store = getStore();
-  const token = store.tokens.find(
-    (t) => t.valid && t.accessToken === accessToken && t.uuidNoDash === selectedProfile
-  );
-  if (!token) {
+  const auth = findAccountByAuthToken(String(accessToken || ''));
+  const token = auth?.token;
+  if (!token || token.uuidNoDash !== selectedProfile) {
     res.status(403).json({ error: 'ForbiddenOperationException', errorMessage: 'Invalid token.' });
     return;
   }
-  const acc = store.accounts.find((a) => a.id === token.accountId);
+  const acc = auth.account;
   if (acc) {
     pendingJoins.set(acc.username.toLowerCase(), {
       uuidNoDash: acc.uuidNoDash,
       serverId: String(serverId),
       ts: Date.now(),
     });
+    if (pendingJoins.size > 512) {
+      const cutoff = Date.now() - 60_000;
+      for (const [key, value] of pendingJoins) {
+        if (value.ts < cutoff) pendingJoins.delete(key);
+      }
+    }
   }
   res.status(204).send();
 });
@@ -254,8 +296,7 @@ yggdrasilRouter.get('/sessionserver/session/minecraft/hasJoined', (req: Request,
     return;
   }
   pendingJoins.delete(username);
-  const store = getStore();
-  const acc = store.accounts.find((a) => a.uuidNoDash === entry.uuidNoDash);
+  const acc = findAccountByUuidNoDash(entry.uuidNoDash);
   if (!acc) {
     res.status(204).send();
     return;
@@ -266,8 +307,7 @@ yggdrasilRouter.get('/sessionserver/session/minecraft/hasJoined', (req: Request,
 yggdrasilRouter.get('/sessionserver/session/minecraft/profile/:uuid', (req: Request, res: Response) => {
   const rawUuid = String(req.params.uuid).replaceAll('-', '').toLowerCase();
   const unsigned = req.query.unsigned !== 'false';
-  const store = getStore();
-  const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === rawUuid);
+  const acc = findAccountByUuidNoDash(rawUuid);
   if (!acc) {
     res.status(204).send();
     return;
@@ -276,14 +316,14 @@ yggdrasilRouter.get('/sessionserver/session/minecraft/profile/:uuid', (req: Requ
 });
 
 yggdrasilRouter.post('/api/profiles/minecraft', (req: Request, res: Response) => {
-  const names = Array.isArray(req.body) ? req.body.map((n) => String(n).toLowerCase()) : [];
-  const store = getStore();
-  const found = store.accounts
-    .filter(
-      (a) =>
-        names.includes(a.username.toLowerCase()) ||
-        (a.displayName && names.includes(a.displayName.toLowerCase())),
-    )
-    .map((a) => ({ id: a.uuidNoDash, name: a.username }));
+  const names = Array.isArray(req.body) ? req.body.map((n) => String(n).trim().toLowerCase()) : [];
+  const found: Array<{ id: string; name: string }> = [];
+  const seen = new Set<string>();
+  for (const name of names) {
+    const acc = findAccountByIdentity(name);
+    if (!acc || seen.has(acc.id)) continue;
+    seen.add(acc.id);
+    found.push({ id: acc.uuidNoDash, name: acc.username });
+  }
   res.json(found);
 });
