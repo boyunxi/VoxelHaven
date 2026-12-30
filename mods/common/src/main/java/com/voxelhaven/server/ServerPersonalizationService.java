@@ -213,8 +213,11 @@ public final class ServerPersonalizationService {
                 }
             }
         }
-        // Retry any pending account-sync outbox ops every 100 ticks (~5 seconds)
+        // Retry pending account-sync outbox ops and initial personalization pull every 100 ticks (~5 seconds)
         if (tickCounter % 100 == 0) {
+            if (PanelSyncClient.isConfigured() && !PanelSyncClient.isPersonalizationSynced()) {
+                PanelSyncClient.pullPersonalizationAsync(server);
+            }
             RealmDataStore store = VoxelHavenCommon.getDataStore();
             if (store != null && store.hasAnyPendingOps()) {
                 PanelSyncClient.flushOutboxAsync(server);
@@ -276,19 +279,19 @@ public final class ServerPersonalizationService {
             return;
         }
         String clean = rawNick.trim();
-        if (store.isDisplayNameTaken(clean, player.getUUID())) {
-            onMessage.accept("§c该中文昵称已被其他玩家使用，请换一个。");
-            return;
-        }
         RealmDataStore.PlayerRecord rec = store.getOrCreatePlayer(player);
-        int cost = Math.max(0, VoxelHavenConfig.get().nickChangeCostCoins);
-        if (cost > 0 && rec.starCoins < cost) {
-            onMessage.accept("§c星币不足！改名需要 " + cost + " 星币，当前: " + rec.starCoins);
-            return;
-        }
 
         if (!PanelSyncClient.isConfigured()) {
-            // Standalone server without Web Panel: apply locally.
+            // Standalone server without Web Panel: enforce locally.
+            if (store.isDisplayNameTaken(clean, player.getUUID())) {
+                onMessage.accept("§c该中文昵称已被其他玩家使用，请换一个。");
+                return;
+            }
+            int cost = Math.max(0, VoxelHavenConfig.get().nickChangeCostCoins);
+            if (cost > 0 && rec.starCoins < cost) {
+                onMessage.accept("§c星币不足！改名需要 " + cost + " 星币，当前: " + rec.starCoins);
+                return;
+            }
             rec.starCoins -= cost;
             rec.displayName = clean;
             store.save();
@@ -299,9 +302,9 @@ public final class ServerPersonalizationService {
             return;
         }
 
+        // Delegate both uniqueness and rename fee enforcement to the authoritative Account Center.
         RealmDataStore.PendingSyncOp op = PanelSyncClient.newOp(player.getUUID().toString(), "nick");
         op.textValue = clean;
-        op.costCoins = cost;
 
         onMessage.accept("§7正在向账号中心校验中文昵称「" + clean + "」...");
         MinecraftServer server = player.server;

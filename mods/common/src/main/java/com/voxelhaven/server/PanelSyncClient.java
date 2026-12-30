@@ -35,6 +35,8 @@ public final class PanelSyncClient {
             .connectTimeout(Duration.ofSeconds(2))
             .build();
     private static final AtomicBoolean FLUSHING = new AtomicBoolean(false);
+    private static final AtomicBoolean PULLING_PERSONALIZATION = new AtomicBoolean(false);
+    private static volatile boolean personalizationSynced = false;
 
     public record AccountSnapshot(
             String displayName,
@@ -69,6 +71,92 @@ public final class PanelSyncClient {
 
     public static boolean isConfigured() {
         return !resolvePanelUrl().isEmpty() && !resolveBridgeToken().isEmpty();
+    }
+
+    public static boolean isPersonalizationSynced() {
+        return personalizationSynced;
+    }
+
+    public static void pullPersonalizationAsync(MinecraftServer server) {
+        String base = resolvePanelUrl();
+        String token = resolveBridgeToken();
+        if (base.isEmpty() || token.isEmpty() || !PULLING_PERSONALIZATION.compareAndSet(false, true)) {
+            return;
+        }
+        String url = base + "/api/internal/personalization";
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(3))
+                .header("Authorization", "Bearer " + token)
+                .GET()
+                .build();
+        HTTP.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                .whenComplete((resp, err) -> {
+                    try {
+                        if (err != null || resp == null || resp.statusCode() != 200) {
+                            if (err != null) {
+                                VoxelHavenConstants.LOG.debug("Panel pullPersonalization deferred: {}", err.getMessage());
+                            }
+                            return;
+                        }
+                        JsonObject obj = GSON.fromJson(resp.body(), JsonObject.class);
+                        if (obj == null) return;
+                        Runnable apply = () -> {
+                            VoxelHavenConfig cfg = VoxelHavenConfig.get();
+                            if (obj.has("welcomeTitle") && obj.get("welcomeTitle").isJsonPrimitive()) {
+                                cfg.welcomeTitle = obj.get("welcomeTitle").getAsString();
+                            }
+                            if (obj.has("welcomeSubtitle") && obj.get("welcomeSubtitle").isJsonPrimitive()) {
+                                cfg.welcomeSubtitle = obj.get("welcomeSubtitle").getAsString();
+                            }
+                            if (obj.has("tabHeader") && obj.get("tabHeader").isJsonPrimitive()) {
+                                cfg.tabHeader = obj.get("tabHeader").getAsString();
+                            }
+                            if (obj.has("tabFooter") && obj.get("tabFooter").isJsonPrimitive()) {
+                                cfg.tabFooter = obj.get("tabFooter").getAsString();
+                            }
+                            if (obj.has("chatFormatEnabled") && obj.get("chatFormatEnabled").isJsonPrimitive()) {
+                                cfg.chatFormatEnabled = obj.get("chatFormatEnabled").getAsBoolean();
+                            }
+                            if (obj.has("dailyCheckinBaseCoins") && obj.get("dailyCheckinBaseCoins").isJsonPrimitive()) {
+                                cfg.dailyCheckinBaseCoins = Math.max(0, obj.get("dailyCheckinBaseCoins").getAsInt());
+                            }
+                            if (obj.has("nickChangeCostCoins") && obj.get("nickChangeCostCoins").isJsonPrimitive()) {
+                                cfg.nickChangeCostCoins = Math.max(0, obj.get("nickChangeCostCoins").getAsInt());
+                            }
+                            if (obj.has("excludedClientMods") && obj.get("excludedClientMods").isJsonArray()) {
+                                List<String> excluded = new ArrayList<>();
+                                for (JsonElement el : obj.getAsJsonArray("excludedClientMods")) {
+                                    if (el.isJsonPrimitive()) {
+                                        String v = el.getAsString().trim();
+                                        if (!v.isEmpty()) excluded.add(v);
+                                    }
+                                }
+                                cfg.excludedClientMods = excluded;
+                            }
+                            cfg.save();
+                            personalizationSynced = true;
+                            if (server != null) {
+                                RealmDataStore ds = VoxelHavenCommon.getDataStore();
+                                if (ds != null) {
+                                    for (ServerPlayer sp : server.getPlayerList().getPlayers()) {
+                                        RealmDataStore.PlayerRecord rec = ds.getOrCreatePlayer(sp);
+                                        ServerPersonalizationService.sendTabListPacket(server, sp, rec);
+                                    }
+                                }
+                            }
+                            VoxelHavenConstants.LOG.info("Pulled authoritative personalization from Web Panel (nickChangeCostCoins={})", cfg.nickChangeCostCoins);
+                        };
+                        if (server != null) {
+                            server.execute(apply);
+                        } else {
+                            apply.run();
+                        }
+                    } catch (Exception parseErr) {
+                        VoxelHavenConstants.LOG.warn("Failed to parse panel personalization: {}", parseErr.getMessage());
+                    } finally {
+                        PULLING_PERSONALIZATION.set(false);
+                    }
+                });
     }
 
     private static String resolvePanelUrl() {
@@ -127,7 +215,9 @@ public final class PanelSyncClient {
         body.put("opId", op.opId);
         body.put("kind", op.kind);
         body.put("deltaCoins", op.deltaCoins);
-        body.put("costCoins", op.costCoins);
+        if (!"nick".equals(op.kind)) {
+            body.put("costCoins", op.costCoins);
+        }
         if (op.itemId != null) body.put("itemId", op.itemId);
         if (op.itemType != null) body.put("itemType", op.itemType);
         if (op.textValue != null) body.put("textValue", op.textValue);

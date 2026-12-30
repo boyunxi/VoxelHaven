@@ -109,6 +109,7 @@ public final class VoxelHavenCommon {
             dataStore = new RealmDataStore(server);
             bridgeHttp = new ServerBridgeHttp(server);
             bridgeHttp.start();
+            PanelSyncClient.pullPersonalizationAsync(server);
             ModuleManager.onServerStarting(server);
         });
 
