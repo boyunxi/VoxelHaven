@@ -64,7 +64,8 @@ export default function ShopDrawer({
         const isEquipped =
           (item.type === 'cape' && profile.equippedCapeId === item.id) ||
           (item.type === 'trail' && profile.equippedTrailId === item.id) ||
-          (item.type === 'title' && profile.title === item.titleText);
+          (item.type === 'title' &&
+            (profile.equippedTitleId === item.id || profile.title === item.titleText));
         const next = await equipCosmetic(item.type, isEquipped ? null : item.id);
         onProfileUpdate(next);
         setMsg(isEquipped ? `已卸下「${item.name}」` : `已装备「${item.name}」`);
@@ -122,7 +123,8 @@ export default function ShopDrawer({
             const isEquipped =
               (item.type === 'cape' && profile.equippedCapeId === item.id) ||
               (item.type === 'trail' && profile.equippedTrailId === item.id) ||
-              (item.type === 'title' && profile.title === item.titleText);
+              (item.type === 'title' &&
+                (profile.equippedTitleId === item.id || profile.title === item.titleText));
 
             return (
               <div key={item.id} className="pixel-well p-3 flex gap-3 items-center">

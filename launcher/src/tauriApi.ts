@@ -10,7 +10,9 @@ export interface AuthProfile {
   displayName?: string | null;
   title?: string | null;
   titleColor?: string | null;
+  equippedTitleId?: string | null;
   starCoins: number;
+  nickChangeCostCoins?: number;
   ownedCosmetics: string[];
   equippedCapeId?: string | null;
   equippedTrailId?: string | null;
@@ -171,7 +173,7 @@ export async function getLauncherState(): Promise<LauncherState> {
     panelUrl: 'http://127.0.0.1:3800',
     loader: 'hybrid',
     memoryMb: 4096,
-    serverAddress: '127.0.0.1:25565',
+    serverAddress: '',
     theme: 'CLASSIC_OAK',
     javaPath: null,
     autoConnect: true,

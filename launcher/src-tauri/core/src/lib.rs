@@ -480,4 +480,71 @@ mod tests {
         assert_eq!(catalog.capes.len(), 1);
         assert_eq!(catalog.capes[0].price, 50);
     }
+
+    #[test]
+    fn default_state_uses_manifest_default_server_address_for_auto_connect() {
+        use super::state::{resolve_effective_server_address, LauncherState};
+
+        let mut state = LauncherState::default();
+        assert!(state.auto_connect);
+        assert_eq!(state.server_address, "");
+        assert_eq!(
+            resolve_effective_server_address(&state, "play.voxelhaven.gg:25565"),
+            Some("play.voxelhaven.gg:25565")
+        );
+
+        state.server_address = "custom.host:25577".to_string();
+        assert_eq!(
+            resolve_effective_server_address(&state, "play.voxelhaven.gg:25565"),
+            Some("custom.host:25577")
+        );
+
+        state.auto_connect = false;
+        assert_eq!(
+            resolve_effective_server_address(&state, "play.voxelhaven.gg:25565"),
+            None
+        );
+    }
+
+    #[test]
+    fn panel_origin_mismatch_blocks_token_leak_and_clears_stale_session() {
+        use super::state::{apply_state_patch, LauncherState, LauncherStatePatch};
+        use super::yggdrasil::{ensure_profile_matches_panel, origins_match};
+
+        assert!(origins_match(
+            "http://127.0.0.1:3800",
+            "http://127.0.0.1:3800/api/yggdrasil"
+        ));
+        assert!(origins_match(
+            "https://panel.example",
+            "https://panel.example:443/api/yggdrasil"
+        ));
+        assert!(!origins_match(
+            "http://127.0.0.1:3800",
+            "http://127.0.0.1:3900/api/yggdrasil"
+        ));
+        assert!(!origins_match(
+            "http://127.0.0.1:3800",
+            "http://evil.example:3800/api/yggdrasil"
+        ));
+
+        let mut state = LauncherState::default();
+        state.panel_url = "http://127.0.0.1:3800".to_string();
+        state.profile.mode = "yggdrasil".to_string();
+        state.profile.access_token = "secret-token-A".to_string();
+        state.profile.yggdrasil_url = Some("http://127.0.0.1:3800/api/yggdrasil".to_string());
+
+        assert!(ensure_profile_matches_panel("http://127.0.0.1:3800", &state.profile).is_ok());
+        assert!(ensure_profile_matches_panel("http://127.0.0.1:3900", &state.profile).is_err());
+        assert!(ensure_profile_matches_panel("http://evil.example:3800", &state.profile).is_err());
+
+        // Switching panel_url in state patch must clear stale Yggdrasil session.
+        let patch: LauncherStatePatch =
+            serde_json::from_str(r#"{"panelUrl":"http://other.example:3800"}"#).unwrap();
+        apply_state_patch(&mut state, patch);
+        assert_eq!(state.panel_url, "http://other.example:3800");
+        assert_eq!(state.profile.mode, "offline");
+        assert_eq!(state.profile.access_token, "0");
+        assert_eq!(state.profile.yggdrasil_url, None);
+    }
 }

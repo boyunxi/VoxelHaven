@@ -25,12 +25,34 @@ impl Default for LauncherState {
             panel_url: "http://127.0.0.1:3800".to_string(),
             loader: "hybrid".to_string(),
             memory_mb: 4096,
-            server_address: "127.0.0.1:25565".to_string(),
+            // Empty means "use manifest.defaultServerAddress" so remote servers work out of the box.
+            server_address: String::new(),
             theme: "CLASSIC_OAK".to_string(),
             java_path: None,
             auto_connect: true,
             profile: create_offline_profile("VoxelPlayer"),
         }
+    }
+}
+
+/// Resolves the effective multiplayer server address when `auto_connect` is enabled.
+/// Uses the user's explicit override when non-empty; otherwise falls back to `manifest_default`.
+pub fn resolve_effective_server_address<'a>(
+    state: &'a LauncherState,
+    manifest_default: &'a str,
+) -> Option<&'a str> {
+    if !state.auto_connect {
+        return None;
+    }
+    let override_addr = state.server_address.trim();
+    if !override_addr.is_empty() {
+        return Some(override_addr);
+    }
+    let def = manifest_default.trim();
+    if !def.is_empty() {
+        Some(def)
+    } else {
+        None
     }
 }
 
@@ -63,6 +85,18 @@ pub fn apply_state_patch(state: &mut LauncherState, patch: LauncherStatePatch) {
         let trimmed = u.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
             state.panel_url = trimmed.to_string();
+            // Clear stale Yggdrasil session whenever panel origin changes so old tokens can never leak.
+            if state.profile.mode == "yggdrasil" {
+                let bound_url = state.profile.yggdrasil_url.as_deref().unwrap_or("");
+                if !crate::yggdrasil::origins_match(bound_url, &state.panel_url) {
+                    let fallback_name = state
+                        .profile
+                        .display_name
+                        .clone()
+                        .unwrap_or_else(|| state.profile.username.clone());
+                    state.profile = create_offline_profile(&fallback_name);
+                }
+            }
         }
     }
     if let Some(l) = patch.loader {

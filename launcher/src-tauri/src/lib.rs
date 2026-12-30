@@ -17,11 +17,11 @@ use voxelhaven_launcher_core::runtime::{
     prepare_runtime, BootstrapProgress, PreparedRuntime, RuntimePrepareOptions,
 };
 use voxelhaven_launcher_core::state::{
-    apply_state_patch, default_instance_dir, default_runtime_dir, load_state, save_state,
-    LauncherState, LauncherStatePatch,
+    apply_state_patch, default_instance_dir, default_runtime_dir, load_state,
+    resolve_effective_server_address, save_state, LauncherState, LauncherStatePatch,
 };
 use voxelhaven_launcher_core::yggdrasil::{
-    buy_cosmetic as core_buy_cosmetic, create_offline_profile,
+    buy_cosmetic as core_buy_cosmetic, create_offline_profile, ensure_profile_matches_panel,
     equip_cosmetic as core_equip_cosmetic, fetch_player_profile as core_fetch_player_profile,
     fetch_shop_catalog as core_fetch_shop_catalog, login_yggdrasil,
     register_account as core_register_account, update_player_profile as core_update_player_profile,
@@ -339,6 +339,7 @@ async fn refresh_player_profile() -> Result<AuthProfile, String> {
         if state.profile.mode != "yggdrasil" {
             return Ok(state.redacted().profile);
         }
+        ensure_profile_matches_panel(&state.panel_url, &state.profile)?;
         let updated = core_fetch_player_profile(&state.panel_url, &state.profile)?;
         state.profile = updated;
         save_state(&state)?;
@@ -434,16 +435,7 @@ async fn prepare_and_sync(
         let (state, manifest, report, prepared) =
             run_prepare_pipeline(&app, None, &loader, selected_optional_ids.as_deref())?;
         let instance_dir = default_instance_dir(&loader);
-        let server_addr = if state.auto_connect {
-            let addr = if state.server_address.trim().is_empty() {
-                manifest.default_server_address.as_str()
-            } else {
-                state.server_address.as_str()
-            };
-            Some(addr)
-        } else {
-            None
-        };
+        let server_addr = resolve_effective_server_address(&state, &manifest.default_server_address);
         let built = build_launch_command(LaunchSpec {
             loader: &loader,
             minecraft_version: &manifest.minecraft_version,
@@ -485,16 +477,7 @@ async fn one_click_launch(
             run_prepare_pipeline(&app, Some(&ps), &loader, selected_optional_ids.as_deref())?;
 
         let instance_dir = default_instance_dir(&loader);
-        let server_addr = if state.auto_connect {
-            let addr = if state.server_address.trim().is_empty() {
-                manifest.default_server_address.as_str()
-            } else {
-                state.server_address.as_str()
-            };
-            Some(addr)
-        } else {
-            None
-        };
+        let server_addr = resolve_effective_server_address(&state, &manifest.default_server_address);
 
         let spec = LaunchSpec {
             loader: &loader,

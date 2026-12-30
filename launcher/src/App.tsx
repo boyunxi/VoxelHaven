@@ -56,7 +56,7 @@ export default function App() {
   const [loader, setLoader] = useState<LoaderKind>('hybrid');
   const [theme, setTheme] = useState('CLASSIC_OAK');
   const [memoryMb, setMemoryMb] = useState(4096);
-  const [serverAddress, setServerAddress] = useState('127.0.0.1:25565');
+  const [serverAddress, setServerAddress] = useState('');
   const [autoConnect, setAutoConnect] = useState(true);
   const [javaPath, setJavaPath] = useState('');
   const [javaReport, setJavaReport] = useState<JavaDetectionReport | null>(null);
@@ -145,7 +145,7 @@ export default function App() {
 
   const persistCurrentSettings = async (overrideJavaPath?: string) => {
     const jp = overrideJavaPath !== undefined ? overrideJavaPath : javaPath;
-    await saveLauncherState({
+    const saved = await saveLauncherState({
       panelUrl,
       loader,
       memoryMb,
@@ -154,6 +154,12 @@ export default function App() {
       javaPath: jp.trim() ? jp.trim() : null,
       autoConnect,
     });
+    if (saved?.profile) {
+      setProfile(saved.profile);
+      if (saved.profile.mode !== 'yggdrasil') {
+        setNickDraft(saved.profile.displayName || saved.profile.username);
+      }
+    }
   };
 
   const handleRescanJava = async (overridePath?: string) => {
@@ -231,7 +237,7 @@ export default function App() {
       setRuntimeSummary(res.runtime);
       setLaunchCmd(res.launchCommand);
       setStatusMsg(
-        `已拉起游戏进程 PID ${res.pid} (${res.runtime.versionId})${autoConnect ? ` · 直连 ${serverAddress}` : ''}`,
+        `已拉起游戏进程 PID ${res.pid} (${res.runtime.versionId})${autoConnect ? ` · 直连 ${serverAddress.trim() || manifest?.defaultServerAddress || '默认服'}` : ''}`,
       );
     } catch (e: unknown) {
       setStatusMsg(`启动失败: ${String(e)}`);
@@ -529,7 +535,7 @@ export default function App() {
               <input
                 value={serverAddress}
                 onChange={(e) => setServerAddress(e.target.value)}
-                placeholder="服务器地址 (127.0.0.1:25565)"
+                placeholder={`留空自动使用清单默认服 (${manifest?.defaultServerAddress || '127.0.0.1:25565'})`}
                 className="flex-1 px-2.5 py-1.5 text-xs bg-black/30 border border-black outline-none"
               />
               <label

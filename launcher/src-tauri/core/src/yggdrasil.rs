@@ -20,7 +20,11 @@ pub struct AuthProfile {
     #[serde(default)]
     pub title_color: Option<String>,
     #[serde(default)]
+    pub equipped_title_id: Option<String>,
+    #[serde(default)]
     pub star_coins: i64,
+    #[serde(default)]
+    pub nick_change_cost_coins: i64,
     #[serde(default)]
     pub owned_cosmetics: Vec<String>,
     #[serde(default)]
@@ -84,7 +88,9 @@ pub fn create_offline_profile(username: &str) -> AuthProfile {
         display_name: Some(final_name.to_string()),
         title: Some("离线旅人".to_string()),
         title_color: Some("7".to_string()),
+        equipped_title_id: None,
         star_coins: 0,
+        nick_change_cost_coins: 0,
         owned_cosmetics: Vec::new(),
         equipped_cape_id: None,
         equipped_trail_id: None,
@@ -105,8 +111,11 @@ pub struct VoxelHavenAccountMeta {
     pub display_name: Option<String>,
     pub title: Option<String>,
     pub title_color: Option<String>,
+    pub equipped_title_id: Option<String>,
     #[serde(default)]
     pub star_coins: i64,
+    #[serde(default)]
+    pub nick_change_cost_coins: i64,
     #[serde(default)]
     pub owned_cosmetics: Vec<String>,
     pub equipped_cape_id: Option<String>,
@@ -152,12 +161,63 @@ fn apply_meta(profile: &mut AuthProfile, meta: VoxelHavenAccountMeta) {
     profile.display_name = meta.display_name.or_else(|| Some(profile.username.clone()));
     profile.title = meta.title;
     profile.title_color = meta.title_color;
+    profile.equipped_title_id = meta.equipped_title_id;
     profile.star_coins = meta.star_coins;
+    if meta.nick_change_cost_coins > 0 || profile.nick_change_cost_coins == 0 {
+        profile.nick_change_cost_coins = meta.nick_change_cost_coins;
+    }
     profile.owned_cosmetics = meta.owned_cosmetics;
     profile.equipped_cape_id = meta.equipped_cape_id;
     profile.equipped_trail_id = meta.equipped_trail_id;
     profile.skin_url = meta.skin_url;
     profile.cape_url = meta.cape_url;
+}
+
+/// Extracts normalized `scheme://host:effective_port` from a URL without pulling extra crates.
+pub fn normalized_origin(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.is_empty() {
+        return None;
+    }
+    let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let (ipv6, tail) = after_bracket.split_once(']')?;
+        let explicit = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        (format!("[{}]", ipv6.to_ascii_lowercase()), explicit)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        (h.to_ascii_lowercase(), p.parse::<u16>().ok())
+    } else {
+        (host_port.to_ascii_lowercase(), None)
+    };
+    let effective_port = port.unwrap_or(if scheme == "https" { 443 } else { 80 });
+    Some(format!("{scheme}://{host}:{effective_port}"))
+}
+
+pub fn origins_match(a: &str, b: &str) -> bool {
+    match (normalized_origin(a), normalized_origin(b)) {
+        (Some(oa), Some(ob)) => oa == ob,
+        _ => false,
+    }
+}
+
+/// Blocks sending a stored Bearer Token to a different panel origin.
+pub fn ensure_profile_matches_panel(panel_url: &str, profile: &AuthProfile) -> Result<(), String> {
+    if profile.mode != "yggdrasil" {
+        return Ok(());
+    }
+    let Some(bound) = profile.yggdrasil_url.as_deref() else {
+        return Err("当前外置会话缺少绑定的面板来源地址，请重新登录".to_string());
+    };
+    if !origins_match(bound, panel_url) {
+        return Err("面板地址已切换，出于安全考虑已阻止向新主机发送旧账号 Token，请重新登录".to_string());
+    }
+    Ok(())
 }
 
 pub fn login_yggdrasil(
@@ -199,7 +259,9 @@ pub fn login_yggdrasil(
         display_name: None,
         title: None,
         title_color: None,
+        equipped_title_id: None,
         star_coins: 0,
+        nick_change_cost_coins: 0,
         owned_cosmetics: Vec::new(),
         equipped_cape_id: None,
         equipped_trail_id: None,
@@ -249,7 +311,9 @@ pub fn register_account(
         display_name: None,
         title: None,
         title_color: None,
+        equipped_title_id: None,
         star_coins: 100,
+        nick_change_cost_coins: 0,
         owned_cosmetics: Vec::new(),
         equipped_cape_id: None,
         equipped_trail_id: None,
@@ -263,6 +327,7 @@ pub fn register_account(
 }
 
 pub fn fetch_player_profile(panel_url: &str, current: &AuthProfile) -> Result<AuthProfile, String> {
+    ensure_profile_matches_panel(panel_url, current)?;
     let endpoint = format!("{}/api/player/me", panel_url.trim_end_matches('/'));
     let client = http_client()?;
     let resp = client
@@ -287,6 +352,7 @@ pub fn update_player_profile(
     display_name: Option<&str>,
     title: Option<&str>,
 ) -> Result<AuthProfile, String> {
+    ensure_profile_matches_panel(panel_url, current)?;
     let endpoint = format!("{}/api/player/profile", panel_url.trim_end_matches('/'));
     let client = http_client()?;
     let resp = client
@@ -331,6 +397,7 @@ pub fn buy_cosmetic(
     item_id: &str,
     auto_equip: bool,
 ) -> Result<AuthProfile, String> {
+    ensure_profile_matches_panel(panel_url, current)?;
     let endpoint = format!("{}/api/shop/buy", panel_url.trim_end_matches('/'));
     let client = http_client()?;
     let resp = client
@@ -358,6 +425,7 @@ pub fn equip_cosmetic(
     item_type: &str,
     item_id: Option<&str>,
 ) -> Result<AuthProfile, String> {
+    ensure_profile_matches_panel(panel_url, current)?;
     let endpoint = format!("{}/api/shop/equip", panel_url.trim_end_matches('/'));
     let client = http_client()?;
     let resp = client
