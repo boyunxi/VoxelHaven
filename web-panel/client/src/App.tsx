@@ -155,6 +155,8 @@ export default function App() {
     excludedClientMods: [],
   });
   const [liveServerMods, setLiveServerMods] = useState<any[]>([]);
+  const [skippedServerOnlyMods, setSkippedServerOnlyMods] = useState<any[]>([]);
+  const [excludeInput, setExcludeInput] = useState('');
 
   // Admin auth state
   const [adminToken, setAdminToken] = useState<string>(
@@ -233,6 +235,7 @@ export default function App() {
     if (cf?.bridgeUrl) setBridgeUrl(cf.bridgeUrl);
     if (pz?.personalization) setPersonalization(pz.personalization);
     if (Array.isArray(pz?.liveServerMods)) setLiveServerMods(pz.liveServerMods);
+    if (Array.isArray(pz?.skippedServerOnlyMods)) setSkippedServerOnlyMods(pz.skippedServerOnlyMods);
   }, []);
 
   const loadManifest = useCallback(async (loader: LoaderChoice) => {
@@ -926,32 +929,119 @@ export default function App() {
             <div className="pixel-panel p-4 space-y-3">
               <h2 className="text-sm font-semibold flex items-center gap-2">
                 <Package className="w-4 h-4" style={{ color: 'var(--vh-accent)' }} />
-                服务端实时模组清单（自动下发客户端必装）
+                服务端实时模组清单与排除名单（白名单控制）
               </h2>
               <p className="text-xs" style={{ color: 'var(--vh-muted)' }}>
-                客户端启动器开启「自动直连」时，会通过分发中心代理自动拉取以下服务端已安装模组并做 SHA-256 校验（无需暴露 bridgeToken）。
+                自动过滤标记为仅服务端的 JAR（如 Fabric environment=server、NeoForge displayTest=IGNORE_ALL_VERSION / side=SERVER），仅发布客户端必装模组并经安全代理下载。
               </p>
-              <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+
+              <div className="flex gap-2 text-xs">
+                <input
+                  value={excludeInput}
+                  onChange={(e) => setExcludeInput(e.target.value)}
+                  placeholder="手动排除的 JAR 文件名（如 luckperms.jar）"
+                  className="flex-1 px-2.5 py-1.5 bg-black/35 border border-black outline-none"
+                />
+                <button
+                  onClick={() => {
+                    const name = excludeInput.trim();
+                    if (!name) return;
+                    if (!personalization.excludedClientMods.includes(name)) {
+                      setPersonalization({
+                        ...personalization,
+                        excludedClientMods: [...personalization.excludedClientMods, name],
+                      });
+                    }
+                    setExcludeInput('');
+                  }}
+                  className="pixel-btn px-3 py-1.5"
+                >
+                  加入排除
+                </button>
+              </div>
+
+              {personalization.excludedClientMods.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {personalization.excludedClientMods.map((name) => (
+                    <span
+                      key={name}
+                      className="text-[11px] px-2 py-0.5 border border-black bg-black/40 font-pixel flex items-center gap-1.5"
+                    >
+                      <span>{name}</span>
+                      <button
+                        onClick={() =>
+                          setPersonalization({
+                            ...personalization,
+                            excludedClientMods: personalization.excludedClientMods.filter((x) => x !== name),
+                          })
+                        }
+                        className="opacity-70 hover:opacity-100 cursor-pointer"
+                        title="恢复下发"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
                 {liveServerMods.length === 0 ? (
                   <div className="pixel-well p-3 text-xs" style={{ color: 'var(--vh-muted)' }}>
                     当前未连接到实时 MC 服务端（启动后自动扫描 mods/ 并展示）。
                   </div>
                 ) : (
-                  liveServerMods.map((m) => (
-                    <div key={m.fileName} className="pixel-well p-2.5 flex items-center justify-between gap-2 text-xs">
-                      <div className="min-w-0">
-                        <div className="font-semibold truncate">{m.name || m.fileName}</div>
-                        <div className="font-pixel text-[11px] truncate opacity-75">
-                          {m.fileName} · {String(m.sha256 || '').slice(0, 12)}...
+                  liveServerMods.map((m) => {
+                    const isExcluded = personalization.excludedClientMods.includes(m.fileName);
+                    return (
+                      <div key={m.fileName} className="pixel-well p-2.5 flex items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <div className="font-semibold truncate">{m.name || m.fileName}</div>
+                          <div className="font-pixel text-[11px] truncate opacity-75">
+                            {m.fileName} · {String(m.sha256 || '').slice(0, 12)}...
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="px-1.5 py-0.5 border border-black bg-black/35 font-pixel text-[10px]" style={{ color: 'var(--vh-accent)' }}>
+                            {String(m.modLoader || 'mod').toUpperCase()}
+                          </span>
+                          <button
+                            onClick={() =>
+                              setPersonalization({
+                                ...personalization,
+                                excludedClientMods: isExcluded
+                                  ? personalization.excludedClientMods.filter((x) => x !== m.fileName)
+                                  : [...personalization.excludedClientMods, m.fileName],
+                              })
+                            }
+                            className="pixel-btn px-2 py-0.5 text-[10px]"
+                          >
+                            {isExcluded ? '恢复下发' : '排除下发'}
+                          </button>
                         </div>
                       </div>
-                      <span className="px-1.5 py-0.5 border border-black bg-black/35 font-pixel text-[10px]" style={{ color: 'var(--vh-accent)' }}>
-                        {String(m.modLoader || 'mod').toUpperCase()}
-                      </span>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
+
+              {skippedServerOnlyMods.length > 0 && (
+                <div className="space-y-1.5 pt-2 border-t border-black/40">
+                  <div className="text-[11px] font-semibold" style={{ color: 'var(--vh-muted)' }}>
+                    已自动跳过（仅服务端或管理员排除）
+                  </div>
+                  <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                    {skippedServerOnlyMods.map((m) => (
+                      <div key={m.fileName} className="pixel-well px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] opacity-80">
+                        <span className="truncate font-pixel">{m.fileName}</span>
+                        <span className="text-[10px] shrink-0" style={{ color: '#fbbf24' }}>
+                          {m.skipReason || 'SERVER-ONLY'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
