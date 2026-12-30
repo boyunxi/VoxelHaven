@@ -66,8 +66,23 @@ interface Account {
   equippedCapeId?: string | null;
   equippedTrailId?: string | null;
   skinUrl: string | null;
-  skinModel: 'default' | 'slim';
-  capeUrl: string | null;
+  skinModel?: 'default' | 'slim';
+  capeUrl?: string | null;
+}
+
+interface ClientExtraItem {
+  id: string;
+  name: string;
+  fileName: string;
+  targetDir: 'resourcepacks' | 'config';
+  size: number;
+  sha256: string;
+  required: boolean;
+  enabled: boolean;
+  overwriteExisting: boolean;
+  description: string;
+  uploadedAt: string;
+  downloadUrl: string;
 }
 
 interface PersonalizationConfig {
@@ -130,8 +145,14 @@ export default function App() {
   const [waystones, setWaystones] = useState<any[]>([]);
   const [modules, setModules] = useState<ModuleItem[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [accountSkinModels, setAccountSkinModels] = useState<Record<string, 'default' | 'slim'>>({});
   const [manifestLoader, setManifestLoader] = useState<LoaderChoice>('hybrid');
   const [manifest, setManifest] = useState<ManifestData | null>(null);
+  const [extras, setExtras] = useState<ClientExtraItem[]>([]);
+  const [extraTargetDir, setExtraTargetDir] = useState<'resourcepacks' | 'config'>('resourcepacks');
+  const [extraOverwrite, setExtraOverwrite] = useState(true);
+  const [extraName, setExtraName] = useState('');
+  const [extraDesc, setExtraDesc] = useState('');
   const [toast, setToast] = useState<string | null>(null);
 
   // Register account form
@@ -216,7 +237,7 @@ export default function App() {
   }, [theme]);
 
   const loadAll = useCallback(async () => {
-    const [st, lg, pl, ws, md, ac, cf, pz] = await Promise.all([
+    const [st, lg, pl, ws, md, ac, cf, pz, ex] = await Promise.all([
       fetch('/api/bridge/status').then((r) => r.json()),
       fetch('/api/bridge/logs').then((r) => r.json()),
       fetch('/api/bridge/players').then((r) => r.json()),
@@ -225,13 +246,23 @@ export default function App() {
       fetch('/api/accounts').then((r) => r.json()),
       fetch('/api/bridge/config').then((r) => r.json()),
       fetch('/api/bridge/personalization').then((r) => r.json()),
+      fetch('/api/distribution/extras').then((r) => r.json()),
     ]);
     setStatus(st);
     setLogs(lg.logs || []);
     setPlayers(pl.players || []);
     setWaystones(ws.waystones || []);
     setModules(md.modules || []);
-    setAccounts(ac.accounts || []);
+    const nextAccounts: Account[] = ac.accounts || [];
+    setAccounts(nextAccounts);
+    setAccountSkinModels((prev) => {
+      const next = { ...prev };
+      for (const a of nextAccounts) {
+        if (!next[a.uuid]) next[a.uuid] = a.skinModel === 'slim' ? 'slim' : 'default';
+      }
+      return next;
+    });
+    if (Array.isArray(ex?.extras)) setExtras(ex.extras);
     if (cf?.bridgeUrl) setBridgeUrl(cf.bridgeUrl);
     if (pz?.personalization) setPersonalization(pz.personalization);
     if (Array.isArray(pz?.liveServerMods)) setLiveServerMods(pz.liveServerMods);
@@ -348,16 +379,94 @@ export default function App() {
     loadAll();
   };
 
-  const uploadTexture = async (uuid: string, kind: 'skin' | 'cape', file: File) => {
+  const uploadTexture = async (
+    uuid: string,
+    kind: 'skin' | 'cape',
+    file: File,
+    model?: 'default' | 'slim',
+  ) => {
     const fd = new FormData();
     fd.append('file', file);
-    if (kind === 'skin') fd.append('model', 'default');
-    const res = await fetch(`/api/accounts/${uuid}/${kind}`, { method: 'POST', body: fd });
+    if (kind === 'skin') fd.append('model', model || accountSkinModels[uuid] || 'default');
+    const res = await fetch(`/api/accounts/${uuid}/${kind}`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: fd,
+    });
+    const data = await res.json().catch(() => ({}));
     if (res.ok) {
       showToast(`${kind === 'skin' ? '皮肤' : '披风'}上传成功，已生成 RSA 签名`);
       loadAll();
+    } else if (res.status === 401) {
+      showToast(data.error || '请先登录管理员账号');
+    } else if (res.status === 403) {
+      showToast(data.error || '无权修改其他账号的外观纹理');
     } else {
-      showToast('上传失败，请确认 PNG 文件有效');
+      showToast(`上传失败: ${data.error || '请确认 PNG 文件有效'}`);
+    }
+  };
+
+  const loadExtras = useCallback(async () => {
+    const data = await fetch('/api/distribution/extras').then((r) => r.json()).catch(() => ({}));
+    if (Array.isArray(data?.extras)) setExtras(data.extras);
+  }, []);
+
+  const uploadExtraFile = async (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('targetDir', extraTargetDir);
+    fd.append('overwriteExisting', String(extraOverwrite));
+    if (extraName.trim()) fd.append('name', extraName.trim());
+    if (extraDesc.trim()) fd.append('description', extraDesc.trim());
+    const res = await fetch('/api/distribution/extras/upload', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: fd,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(res.status === 401 ? '请先登录管理员账号' : `上传失败: ${data.error || res.status}`);
+      return;
+    }
+    setExtraName('');
+    setExtraDesc('');
+    showToast(`已上传附加文件 ${data.extra?.fileName || file.name} → ${extraTargetDir}/`);
+    loadExtras();
+  };
+
+  const toggleExtraItem = async (item: ClientExtraItem) => {
+    const res = await fetch('/api/distribution/extras/toggle', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ id: item.id, enabled: !item.enabled }),
+    });
+    if (res.status === 401) {
+      showToast('请先登录管理员账号');
+      return;
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      showToast(`操作失败: ${data.error || res.status}`);
+      return;
+    }
+    loadExtras();
+  };
+
+  const deleteExtraItem = async (item: ClientExtraItem) => {
+    const res = await fetch(`/api/distribution/extras/${encodeURIComponent(item.id)}`, {
+      method: 'DELETE',
+      headers: authHeaders(),
+    });
+    if (res.status === 401) {
+      showToast('请先登录管理员账号');
+      return;
+    }
+    if (res.ok) {
+      showToast(`已删除附加文件 ${item.fileName}`);
+      loadExtras();
+    } else {
+      const data = await res.json().catch(() => ({}));
+      showToast(`删除失败: ${data.error || res.status}`);
     }
   };
 
@@ -1097,54 +1206,86 @@ export default function App() {
             </form>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {accounts.map((acc) => (
-                <div key={acc.id} className="pixel-panel p-4 flex items-center gap-3">
-                  <SkinPreview skinUrl={acc.skinUrl} username={acc.username} />
-                  <div className="flex-1 min-w-0">
-                    <div className="font-semibold text-sm flex items-center gap-2">
-                      <span>{acc.username}</span>
-                      <span className="text-xs px-1.5 py-0.5 bg-black/30 border border-black" style={{ color: 'var(--vh-accent)' }}>
-                        {acc.title}
-                      </span>
-                    </div>
-                    <div className="text-xs font-pixel truncate mt-0.5" style={{ color: 'var(--vh-muted)' }}>
-                      UUID: {acc.uuid}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                      <label className="pixel-btn px-2 py-1 text-xs flex items-center gap-1 cursor-pointer">
-                        <Upload className="w-3 h-3" /> 上传皮肤
-                        <input
-                          type="file"
-                          accept="image/png"
-                          className="hidden"
+              {accounts.map((acc) => {
+                const selectedModel = accountSkinModels[acc.uuid] || acc.skinModel || 'default';
+                const currentModel = acc.skinModel === 'slim' ? 'slim' : 'default';
+                return (
+                  <div key={acc.id} className="pixel-panel p-4 flex items-center gap-3">
+                    <SkinPreview
+                      skinUrl={acc.skinUrl}
+                      capeUrl={acc.capeUrl ?? null}
+                      skinModel={currentModel}
+                      username={acc.displayName || acc.username}
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="font-semibold text-sm flex flex-wrap items-center gap-2">
+                        <span>{acc.displayName || acc.username}</span>
+                        {acc.displayName && acc.displayName !== acc.username && (
+                          <span className="text-[11px] font-pixel opacity-70">({acc.username})</span>
+                        )}
+                        <span className="text-xs px-1.5 py-0.5 bg-black/30 border border-black" style={{ color: 'var(--vh-accent)' }}>
+                          {acc.title}
+                        </span>
+                        <span
+                          className="text-[10px] font-pixel px-1.5 py-0.5 bg-black/40 border border-black"
+                          style={{ color: currentModel === 'slim' ? '#4ad7df' : '#d6c7b2' }}
+                        >
+                          {currentModel === 'slim' ? 'SLIM' : 'CLASSIC'}
+                        </span>
+                      </div>
+                      <div className="text-xs font-pixel truncate mt-0.5" style={{ color: 'var(--vh-muted)' }}>
+                        UUID: {acc.uuid}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                        <select
+                          value={selectedModel}
                           onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) uploadTexture(acc.uuid, 'skin', f);
+                            const nextModel = e.target.value === 'slim' ? 'slim' : 'default';
+                            setAccountSkinModels((prev) => ({ ...prev, [acc.uuid]: nextModel }));
                           }}
-                        />
-                      </label>
-                      <label className="pixel-btn px-2 py-1 text-xs flex items-center gap-1 cursor-pointer">
-                        <Upload className="w-3 h-3" /> 上传披风
-                        <input
-                          type="file"
-                          accept="image/png"
-                          className="hidden"
-                          onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) uploadTexture(acc.uuid, 'cape', f);
-                          }}
-                        />
-                      </label>
-                      <button
-                        onClick={() => grantCoins(acc, 100)}
-                        className="pixel-btn px-2 py-1 text-xs font-pixel"
-                      >
-                        +100 星币 ({acc.starCoins})
-                      </button>
+                          className="pixel-well px-1.5 py-1 text-xs font-pixel outline-none"
+                          title="上传皮肤时使用的手臂模型"
+                        >
+                          <option value="default">Classic</option>
+                          <option value="slim">Slim</option>
+                        </select>
+                        <label className="pixel-btn px-2 py-1 text-xs flex items-center gap-1 cursor-pointer">
+                          <Upload className="w-3 h-3" /> 上传皮肤
+                          <input
+                            type="file"
+                            accept="image/png"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (f) uploadTexture(acc.uuid, 'skin', f, selectedModel);
+                              e.currentTarget.value = '';
+                            }}
+                          />
+                        </label>
+                        <label className="pixel-btn px-2 py-1 text-xs flex items-center gap-1 cursor-pointer">
+                          <Upload className="w-3 h-3" /> 上传披风
+                          <input
+                            type="file"
+                            accept="image/png"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (f) uploadTexture(acc.uuid, 'cape', f);
+                              e.currentTarget.value = '';
+                            }}
+                          />
+                        </label>
+                        <button
+                          onClick={() => grantCoins(acc, 100)}
+                          className="pixel-btn px-2 py-1 text-xs font-pixel"
+                        >
+                          +100 星币 ({acc.starCoins})
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
@@ -1271,6 +1412,130 @@ export default function App() {
                 )}
               </div>
             )}
+
+            {/* Client Resourcepacks & Preset Configs Distribution */}
+            <div className="pixel-panel p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold flex items-center gap-2">
+                    <Package className="w-4 h-4" style={{ color: 'var(--vh-accent)' }} />
+                    客户端资源包与预设配置分发
+                  </h2>
+                  <p className="text-xs mt-0.5" style={{ color: 'var(--vh-muted)' }}>
+                    支持下发材质/资源包（.zip → resourcepacks/）与预设配置（.json / .toml / .txt / .cfg / .properties → config/），单文件上限 30 MB。
+                  </p>
+                </div>
+                <button onClick={loadExtras} className="pixel-btn px-2.5 py-1.5 text-xs flex items-center gap-1">
+                  <RefreshCw className="w-3.5 h-3.5" /> 刷新
+                </button>
+              </div>
+
+              <div className="pixel-well p-3 grid grid-cols-1 md:grid-cols-12 gap-2 items-center text-xs">
+                <select
+                  value={extraTargetDir}
+                  onChange={(e) => {
+                    const nextDir = e.target.value === 'config' ? 'config' : 'resourcepacks';
+                    setExtraTargetDir(nextDir);
+                    setExtraOverwrite(nextDir === 'resourcepacks');
+                  }}
+                  className="md:col-span-3 px-2.5 py-1.5 bg-black/35 border border-black outline-none font-pixel"
+                >
+                  <option value="resourcepacks">resourcepacks (资源包 .zip)</option>
+                  <option value="config">config (预设配置)</option>
+                </select>
+                <input
+                  value={extraName}
+                  onChange={(e) => setExtraName(e.target.value)}
+                  placeholder="显示名称（可选，默认文件名）"
+                  className="md:col-span-3 px-2.5 py-1.5 bg-black/35 border border-black outline-none"
+                />
+                <input
+                  value={extraDesc}
+                  onChange={(e) => setExtraDesc(e.target.value)}
+                  placeholder="简短说明（可选）"
+                  className="md:col-span-2 px-2.5 py-1.5 bg-black/35 border border-black outline-none"
+                />
+                <label className="md:col-span-2 flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={extraOverwrite}
+                    onChange={(e) => setExtraOverwrite(e.target.checked)}
+                  />
+                  <span>覆盖已有本地文件</span>
+                </label>
+                <label className="md:col-span-2 pixel-btn-accent px-2.5 py-1.5 text-xs flex items-center justify-center gap-1 cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" /> 上传文件
+                  <input
+                    type="file"
+                    accept={
+                      extraTargetDir === 'resourcepacks'
+                        ? '.zip'
+                        : '.json,.toml,.txt,.cfg,.properties'
+                    }
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) uploadExtraFile(f);
+                      e.currentTarget.value = '';
+                    }}
+                  />
+                </label>
+              </div>
+
+              {extras.length === 0 ? (
+                <div className="pixel-well p-5 text-center text-xs" style={{ color: 'var(--vh-muted)' }}>
+                  暂未上传客户端资源包或预设配置。
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {extras.map((item) => (
+                    <div key={item.id} className="pixel-well p-3 flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="font-semibold text-sm flex flex-wrap items-center gap-2">
+                          <span>{item.name}</span>
+                          <span
+                            className="text-[10px] font-pixel px-1.5 py-0.5 border border-black bg-black/40"
+                            style={{ color: item.targetDir === 'resourcepacks' ? '#4ad7df' : '#f5b942' }}
+                          >
+                            {item.targetDir}/
+                          </span>
+                          <span
+                            className="text-[10px] font-pixel px-1.5 py-0.5 border border-black bg-black/30"
+                            style={{ color: item.overwriteExisting ? '#ff963e' : 'var(--vh-muted)' }}
+                          >
+                            {item.overwriteExisting ? '覆盖本地' : '保留本地'}
+                          </span>
+                        </div>
+                        <div className="text-xs font-pixel mt-0.5 truncate" style={{ color: 'var(--vh-accent)' }}>
+                          {item.fileName} · {(item.size / 1024).toFixed(1)} KB
+                        </div>
+                        <div className="text-[11px] font-pixel mt-0.5 truncate opacity-70">
+                          SHA-256: {item.sha256}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <a href={item.downloadUrl} className="pixel-btn px-2.5 py-1.5 text-xs">
+                          下载
+                        </a>
+                        <button
+                          onClick={() => toggleExtraItem(item)}
+                          className={`px-2.5 py-1.5 text-xs ${item.enabled ? 'pixel-btn-accent' : 'pixel-btn'}`}
+                        >
+                          {item.enabled ? '已启用分发' : '已停用'}
+                        </button>
+                        <button
+                          onClick={() => deleteExtraItem(item)}
+                          className="pixel-btn px-2.5 py-1.5 text-xs"
+                          style={{ color: '#ff7a70' }}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         )}
       </main>
