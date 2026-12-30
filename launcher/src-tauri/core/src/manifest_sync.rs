@@ -43,6 +43,30 @@ pub struct ManifestMod {
     pub download_url: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestExtra {
+    pub id: String,
+    pub name: String,
+    pub file_name: String,
+    pub target_dir: String,
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub overwrite_existing: bool,
+    #[serde(default)]
+    pub description: String,
+    pub download_url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DistributionManifest {
@@ -55,6 +79,8 @@ pub struct DistributionManifest {
     pub server_name: String,
     pub updated_at: String,
     pub mods: Vec<ManifestMod>,
+    #[serde(default)]
+    pub extras: Vec<ManifestExtra>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +93,14 @@ pub struct SyncReport {
     pub verified: Vec<String>,
     pub removed: Vec<String>,
     pub skipped_optional: Vec<String>,
+    #[serde(default)]
+    pub extras_downloaded: Vec<String>,
+    #[serde(default)]
+    pub extras_verified: Vec<String>,
+    #[serde(default)]
+    pub extras_skipped: Vec<String>,
+    #[serde(default)]
+    pub extras_removed: Vec<String>,
     pub timestamp: String,
 }
 
@@ -201,6 +235,106 @@ pub fn sync_instance(
         let _ = fs::write(&state_file, json);
     }
 
+    // Sync optional extras (resourcepacks & config) with dedicated managed tracking.
+    let extras_state_file = instance_dir.join(".vh-managed-extras.json");
+    let prev_managed_extras: Vec<String> = fs::read_to_string(&extras_state_file)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let mut extras_downloaded = Vec::new();
+    let mut extras_verified = Vec::new();
+    let mut extras_skipped = Vec::new();
+    let mut active_extras = HashSet::new();
+
+    for extra in &manifest.extras {
+        if extra.target_dir != "resourcepacks" && extra.target_dir != "config" {
+            return Err(format!(
+                "附加资源 {} 的 targetDir 非法: {}（仅允许 resourcepacks 或 config）",
+                extra.id, extra.target_dir
+            ));
+        }
+        validate_safe_filename(&extra.file_name)?;
+        let rel_key = format!("{}/{}", extra.target_dir, extra.file_name);
+
+        if !extra.enabled && !extra.required {
+            extras_skipped.push(rel_key);
+            continue;
+        }
+
+        active_extras.insert(rel_key.clone());
+        let dir_path = instance_dir.join(&extra.target_dir);
+        fs::create_dir_all(&dir_path)
+            .map_err(|e| format!("创建 {} 目录失败: {e}", extra.target_dir))?;
+        let target = dir_path.join(&extra.file_name);
+
+        if !extra.overwrite_existing && target.exists() {
+            extras_skipped.push(rel_key);
+            continue;
+        }
+
+        if target.exists() {
+            if let Ok(existing_hash) = sha256_file(&target) {
+                if existing_hash.eq_ignore_ascii_case(&extra.sha256) {
+                    extras_verified.push(rel_key);
+                    continue;
+                }
+            }
+        }
+
+        let resp = client
+            .get(&extra.download_url)
+            .send()
+            .map_err(|e| format!("下载附加资源 {} 失败: {e}", rel_key))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "下载附加资源 {} 失败: HTTP {}",
+                rel_key,
+                resp.status()
+            ));
+        }
+        let bytes = resp
+            .bytes()
+            .map_err(|e| format!("读取附加资源 {} 数据失败: {e}", rel_key))?;
+        let got_hash = sha256_bytes(&bytes);
+        if !got_hash.eq_ignore_ascii_case(&extra.sha256) {
+            return Err(format!(
+                "附加资源 {} SHA-256 校验失败！期望 {}，实际 {}",
+                rel_key, extra.sha256, got_hash
+            ));
+        }
+        let tmp_target = dir_path.join(format!(".{}.tmp", extra.file_name));
+        fs::write(&tmp_target, &bytes)
+            .map_err(|e| format!("写入临时文件 {} 失败: {e}", tmp_target.display()))?;
+        crate::state::replace_file_safely(&tmp_target, &target)
+            .map_err(|e| format!("写入 {} 失败: {e}", target.display()))?;
+        extras_downloaded.push(rel_key);
+    }
+
+    let mut extras_removed = Vec::new();
+    for old_rel in prev_managed_extras {
+        // Only auto-remove stale managed resourcepacks; never delete player local config files.
+        let Some(fname) = old_rel.strip_prefix("resourcepacks/") else {
+            continue;
+        };
+        if validate_safe_filename(fname).is_err() {
+            continue;
+        }
+        if !active_extras.contains(&old_rel) {
+            let old_path = instance_dir.join("resourcepacks").join(fname);
+            if old_path.exists() {
+                let _ = fs::remove_file(&old_path);
+                extras_removed.push(old_rel);
+            }
+        }
+    }
+
+    let mut managed_extras_vec: Vec<String> = active_extras.into_iter().collect();
+    managed_extras_vec.sort();
+    if let Ok(json) = serde_json::to_string_pretty(&managed_extras_vec) {
+        let _ = fs::write(&extras_state_file, json);
+    }
+
     Ok((
         manifest,
         SyncReport {
@@ -211,6 +345,10 @@ pub fn sync_instance(
             verified,
             removed,
             skipped_optional,
+            extras_downloaded,
+            extras_verified,
+            extras_skipped,
+            extras_removed,
             timestamp: Utc::now().to_rfc3339(),
         },
     ))

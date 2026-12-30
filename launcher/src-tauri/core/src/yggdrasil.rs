@@ -34,6 +34,8 @@ pub struct AuthProfile {
     #[serde(default)]
     pub skin_url: Option<String>,
     #[serde(default)]
+    pub skin_model: Option<String>,
+    #[serde(default)]
     pub cape_url: Option<String>,
 }
 
@@ -95,6 +97,7 @@ pub fn create_offline_profile(username: &str) -> AuthProfile {
         equipped_cape_id: None,
         equipped_trail_id: None,
         skin_url: None,
+        skin_model: None,
         cape_url: None,
     }
 }
@@ -121,6 +124,8 @@ pub struct VoxelHavenAccountMeta {
     pub equipped_cape_id: Option<String>,
     pub equipped_trail_id: Option<String>,
     pub skin_url: Option<String>,
+    #[serde(default)]
+    pub skin_model: Option<String>,
     pub cape_url: Option<String>,
 }
 
@@ -170,6 +175,7 @@ fn apply_meta(profile: &mut AuthProfile, meta: VoxelHavenAccountMeta) {
     profile.equipped_cape_id = meta.equipped_cape_id;
     profile.equipped_trail_id = meta.equipped_trail_id;
     profile.skin_url = meta.skin_url;
+    profile.skin_model = meta.skin_model;
     profile.cape_url = meta.cape_url;
 }
 
@@ -266,6 +272,7 @@ pub fn login_yggdrasil(
         equipped_cape_id: None,
         equipped_trail_id: None,
         skin_url: None,
+        skin_model: None,
         cape_url: None,
     };
     if let Some(meta) = data.voxelhaven {
@@ -318,6 +325,7 @@ pub fn register_account(
         equipped_cape_id: None,
         equipped_trail_id: None,
         skin_url: None,
+        skin_model: None,
         cape_url: None,
     };
     if let Some(meta) = data.voxelhaven {
@@ -442,6 +450,223 @@ pub fn equip_cosmetic(
     let data: ProfileActionResponse = resp
         .json()
         .map_err(|e| format!("解析装备响应失败: {e}"))?;
+    let mut updated = current.clone();
+    apply_meta(&mut updated, data.profile);
+    Ok(updated)
+}
+
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Pure-Rust RFC 4648 standard Base64 encoder (no extra crate dependencies).
+pub fn base64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(B64_TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64_TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(B64_TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(B64_TABLE[(n & 0x3f) as usize] as char);
+    }
+    match rem {
+        [a] => {
+            let n = (*a as u32) << 16;
+            out.push(B64_TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(B64_TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+            out.push(B64_TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(B64_TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(B64_TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Pure-Rust RFC 4648 standard Base64 decoder (ignores ASCII whitespace).
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !cleaned.len().is_multiple_of(4) {
+        return Err("Base64 长度无效（必须为 4 的倍数）".to_string());
+    }
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    let (chunks, _) = cleaned.as_chunks::<4>();
+    let num_chunks = chunks.len();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == num_chunks;
+        let pad_count = match (chunk[2] == b'=', chunk[3] == b'=') {
+            (false, false) => 0,
+            (false, true) if is_last => 1,
+            (true, true) if is_last => 2,
+            _ => return Err("Base64 填充字符 '=' 位置非法".to_string()),
+        };
+
+        let a = b64_val(chunk[0]).ok_or_else(|| "Base64 包含非法字符".to_string())?;
+        let b = b64_val(chunk[1]).ok_or_else(|| "Base64 包含非法字符".to_string())?;
+        match pad_count {
+            0 => {
+                let c = b64_val(chunk[2]).ok_or_else(|| "Base64 包含非法字符".to_string())?;
+                let d = b64_val(chunk[3]).ok_or_else(|| "Base64 包含非法字符".to_string())?;
+                let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+                out.push(((n >> 16) & 0xff) as u8);
+                out.push(((n >> 8) & 0xff) as u8);
+                out.push((n & 0xff) as u8);
+            }
+            1 => {
+                let c = b64_val(chunk[2]).ok_or_else(|| "Base64 包含非法字符".to_string())?;
+                let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6);
+                out.push(((n >> 16) & 0xff) as u8);
+                out.push(((n >> 8) & 0xff) as u8);
+            }
+            2 => {
+                let n = ((a as u32) << 18) | ((b as u32) << 12);
+                out.push(((n >> 16) & 0xff) as u8);
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(out)
+}
+
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+const MAX_SKIN_PNG_BYTES: usize = 2 * 1024 * 1024;
+
+/// Validates raw skin PNG header and dimensions locally (64x64, 64x32, or 128x128; <= 2MB).
+pub fn validate_skin_png_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 24 {
+        return Err("皮肤文件过小，不是有效的 PNG 图片".to_string());
+    }
+    if bytes.len() > MAX_SKIN_PNG_BYTES {
+        return Err("皮肤 PNG 文件不能超过 2 MB".to_string());
+    }
+    if bytes[..8] != PNG_MAGIC {
+        return Err("皮肤文件格式无效（缺少 PNG 文件头）".to_string());
+    }
+    let ihdr_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if ihdr_len != 13 || &bytes[12..16] != b"IHDR" {
+        return Err("皮肤 PNG 缺少有效的 IHDR 数据块".to_string());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if !matches!((width, height), (64, 64) | (64, 32) | (128, 128)) {
+        return Err(format!(
+            "不支持的皮肤尺寸 {width}x{height}，仅支持 64x64、64x32 或 128x128 PNG"
+        ));
+    }
+    Ok((width, height))
+}
+
+fn normalize_skin_model(model: &str) -> Result<&'static str, String> {
+    match model.trim().to_ascii_lowercase().as_str() {
+        "" | "default" | "classic" => Ok("default"),
+        "slim" => Ok("slim"),
+        other => Err(format!("不支持的皮肤模型: {other}（仅支持 default / slim）")),
+    }
+}
+
+pub fn upload_player_skin(
+    panel_url: &str,
+    current: &AuthProfile,
+    png_bytes: &[u8],
+    model: &str,
+) -> Result<AuthProfile, String> {
+    ensure_profile_matches_panel(panel_url, current)?;
+    validate_skin_png_bytes(png_bytes)?;
+    let normalized_model = normalize_skin_model(model)?;
+    let endpoint = format!("{}/api/player/skin", panel_url.trim_end_matches('/'));
+    let client = http_client()?;
+    let resp = client
+        .post(&endpoint)
+        .bearer_auth(&current.access_token)
+        .json(&json!({
+            "pngBase64": base64_encode(png_bytes),
+            "model": normalized_model,
+        }))
+        .send()
+        .map_err(|e| format!("上传皮肤失败 ({endpoint}): {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().unwrap_or_default();
+        return Err(format!("上传皮肤失败 (HTTP {status}): {text}"));
+    }
+    let data: ProfileActionResponse = resp
+        .json()
+        .map_err(|e| format!("解析上传皮肤响应失败: {e}"))?;
+    let mut updated = current.clone();
+    apply_meta(&mut updated, data.profile);
+    Ok(updated)
+}
+
+pub fn set_player_skin_model(
+    panel_url: &str,
+    current: &AuthProfile,
+    model: &str,
+) -> Result<AuthProfile, String> {
+    ensure_profile_matches_panel(panel_url, current)?;
+    let normalized_model = normalize_skin_model(model)?;
+    let endpoint = format!("{}/api/player/skin-model", panel_url.trim_end_matches('/'));
+    let client = http_client()?;
+    let resp = client
+        .patch(&endpoint)
+        .bearer_auth(&current.access_token)
+        .json(&json!({ "model": normalized_model }))
+        .send()
+        .map_err(|e| format!("切换皮肤模型失败 ({endpoint}): {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().unwrap_or_default();
+        return Err(format!("切换皮肤模型失败 (HTTP {status}): {text}"));
+    }
+    let data: ProfileActionResponse = resp
+        .json()
+        .map_err(|e| format!("解析切换皮肤模型响应失败: {e}"))?;
+    let mut updated = current.clone();
+    apply_meta(&mut updated, data.profile);
+    Ok(updated)
+}
+
+pub fn reset_player_skin(
+    panel_url: &str,
+    current: &AuthProfile,
+) -> Result<AuthProfile, String> {
+    ensure_profile_matches_panel(panel_url, current)?;
+    let endpoint = format!("{}/api/player/skin", panel_url.trim_end_matches('/'));
+    let client = http_client()?;
+    let resp = client
+        .delete(&endpoint)
+        .bearer_auth(&current.access_token)
+        .send()
+        .map_err(|e| format!("重置皮肤失败 ({endpoint}): {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().unwrap_or_default();
+        return Err(format!("重置皮肤失败 (HTTP {status}): {text}"));
+    }
+    let data: ProfileActionResponse = resp
+        .json()
+        .map_err(|e| format!("解析重置皮肤响应失败: {e}"))?;
     let mut updated = current.clone();
     apply_meta(&mut updated, data.profile);
     Ok(updated)

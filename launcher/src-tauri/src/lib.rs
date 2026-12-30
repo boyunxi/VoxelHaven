@@ -9,6 +9,9 @@ use tauri::{AppHandle, Emitter, State};
 use voxelhaven_launcher_core::java_detect::{
     detect_java_runtimes as core_detect_java, resolve_java_executable, JavaDetectionReport,
 };
+use voxelhaven_launcher_core::java_install::{
+    install_portable_java21 as core_install_java21, JavaInstallResult,
+};
 use voxelhaven_launcher_core::jvm_builder::{build_launch_command, spawn_game_piped, LaunchSpec};
 use voxelhaven_launcher_core::manifest_sync::{
     fetch_manifest as core_fetch_manifest, sync_instance, DistributionManifest, SyncReport,
@@ -16,16 +19,22 @@ use voxelhaven_launcher_core::manifest_sync::{
 use voxelhaven_launcher_core::runtime::{
     prepare_runtime, BootstrapProgress, PreparedRuntime, RuntimePrepareOptions,
 };
+use voxelhaven_launcher_core::server_ping::{
+    ping_minecraft_server as core_ping_server, ServerPingResult,
+};
 use voxelhaven_launcher_core::state::{
     apply_state_patch, default_instance_dir, default_runtime_dir, load_state,
     resolve_effective_server_address, save_state, LauncherState, LauncherStatePatch,
 };
 use voxelhaven_launcher_core::yggdrasil::{
-    buy_cosmetic as core_buy_cosmetic, create_offline_profile, ensure_profile_matches_panel,
-    equip_cosmetic as core_equip_cosmetic, fetch_player_profile as core_fetch_player_profile,
+    base64_decode, buy_cosmetic as core_buy_cosmetic, create_offline_profile,
+    ensure_profile_matches_panel, equip_cosmetic as core_equip_cosmetic,
+    fetch_player_profile as core_fetch_player_profile,
     fetch_shop_catalog as core_fetch_shop_catalog, login_yggdrasil,
-    register_account as core_register_account, update_player_profile as core_update_player_profile,
-    AuthProfile, CosmeticsCatalog,
+    register_account as core_register_account, reset_player_skin as core_reset_player_skin,
+    set_player_skin_model as core_set_player_skin_model,
+    update_player_profile as core_update_player_profile,
+    upload_player_skin as core_upload_player_skin, AuthProfile, CosmeticsCatalog,
 };
 
 const MAX_LOG_LINES: usize = 800;
@@ -198,7 +207,46 @@ fn run_prepare_pipeline(
             percent: 1.0,
         },
     );
-    let java = resolve_java_executable(state.java_path.as_deref())?;
+    let java = match resolve_java_executable(state.java_path.as_deref()) {
+        Ok(found) => found,
+        Err(err) => {
+            let has_custom = state
+                .java_path
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if has_custom {
+                return Err(err);
+            }
+            if let Some(ps) = proc_state {
+                push_and_emit_log(
+                    app,
+                    ps,
+                    "system",
+                    "未检测到 Java 21+，正在自动下载便携版 Eclipse Temurin 21 JRE...".to_string(),
+                );
+            }
+            let app_java = app.clone();
+            let java_cb = move |p: BootstrapProgress| {
+                emit_progress(&app_java, p);
+            };
+            let installed = core_install_java21(&runtime_dir, Some(&java_cb))?;
+            if let Some(ps) = proc_state {
+                push_and_emit_log(
+                    app,
+                    ps,
+                    "system",
+                    format!(
+                        "便携版 Java 就绪: {} ({}) {}",
+                        installed.candidate.major_version,
+                        installed.candidate.vendor,
+                        installed.candidate.path
+                    ),
+                );
+            }
+            installed.candidate
+        }
+    };
     if let Some(ps) = proc_state {
         push_and_emit_log(
             app,
@@ -277,6 +325,80 @@ async fn detect_java_runtimes() -> Result<JavaDetectionReport, String> {
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))
+}
+
+#[tauri::command]
+async fn install_java21(app: AppHandle) -> Result<JavaInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime_dir = default_runtime_dir();
+        let app_clone = app.clone();
+        let cb = move |p: BootstrapProgress| {
+            emit_progress(&app_clone, p);
+        };
+        core_install_java21(&runtime_dir, Some(&cb))
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn ping_server(address: String) -> Result<ServerPingResult, String> {
+    tauri::async_runtime::spawn_blocking(move || core_ping_server(&address, 3000))
+        .await
+        .map_err(|e| format!("后台任务失败: {e}"))
+}
+
+#[tauri::command]
+async fn upload_player_skin(png_base64: String, model: String) -> Result<AuthProfile, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut state = load_state();
+        if state.profile.mode != "yggdrasil" {
+            return Err("请先使用外置账号登录后再上传皮肤".to_string());
+        }
+        let raw_b64 = png_base64
+            .trim()
+            .strip_prefix("data:image/png;base64,")
+            .unwrap_or(png_base64.trim());
+        let png_bytes = base64_decode(raw_b64)?;
+        let updated = core_upload_player_skin(&state.panel_url, &state.profile, &png_bytes, &model)?;
+        state.profile = updated;
+        save_state(&state)?;
+        Ok(state.redacted().profile)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn set_player_skin_model(model: String) -> Result<AuthProfile, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut state = load_state();
+        if state.profile.mode != "yggdrasil" {
+            return Err("请先使用外置账号登录后再切换皮肤模型".to_string());
+        }
+        let updated = core_set_player_skin_model(&state.panel_url, &state.profile, &model)?;
+        state.profile = updated;
+        save_state(&state)?;
+        Ok(state.redacted().profile)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn reset_player_skin() -> Result<AuthProfile, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut state = load_state();
+        if state.profile.mode != "yggdrasil" {
+            return Err("请先使用外置账号登录后再重置皮肤".to_string());
+        }
+        let updated = core_reset_player_skin(&state.panel_url, &state.profile)?;
+        state.profile = updated;
+        save_state(&state)?;
+        Ok(state.redacted().profile)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 #[tauri::command]
@@ -695,11 +817,16 @@ pub fn run() {
             get_launcher_state,
             save_launcher_state,
             detect_java_runtimes,
+            install_java21,
+            ping_server,
             fetch_manifest,
             login_account,
             register_account,
             refresh_player_profile,
             update_player_profile,
+            upload_player_skin,
+            set_player_skin_model,
+            reset_player_skin,
             fetch_shop_catalog,
             buy_cosmetic,
             equip_cosmetic,

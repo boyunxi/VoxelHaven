@@ -187,6 +187,12 @@ fn collect_candidate_paths(custom_path: Option<&str>) -> Vec<(PathBuf, String)> 
             "voxelhaven-runtime",
             &mut out,
         );
+        collect_subdir_java_bins(
+            &home.join(".voxelhaven").join("runtime").join("java"),
+            &["Contents", "Home", "bin"],
+            "voxelhaven-runtime",
+            &mut out,
+        );
         if cfg!(target_os = "macos") {
             collect_subdir_java_bins(
                 &home.join("Library").join("Java").join("JavaVirtualMachines"),
@@ -290,6 +296,11 @@ pub fn detect_java_runtimes(custom_path: Option<&str>) -> JavaDetectionReport {
         let b_custom_ok = b.source == "custom" && b.major_version >= 21;
         if a_custom_ok != b_custom_ok {
             return b_custom_ok.cmp(&a_custom_ok);
+        }
+        let a_vh_21 = a.source == "voxelhaven-runtime" && a.major_version == 21;
+        let b_vh_21 = b.source == "voxelhaven-runtime" && b.major_version == 21;
+        if a_vh_21 != b_vh_21 {
+            return b_vh_21.cmp(&a_vh_21);
         }
         let tier = |m: u32| -> (u8, u32) {
             if m == 21 {
