@@ -7,7 +7,10 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import multer from 'multer';
 import { WebSocket, WebSocketServer } from 'ws';
 import { inspectModJar } from './jarInspect.js';
+import { ensureBuiltinCapeTextures, findCosmeticItem, getCosmeticsCatalog } from './cosmetics.js';
 import {
+  defaultPersonalization,
+  deriveProtocolUsername,
   ensureDirs,
   ensureRsaKeys,
   getStore,
@@ -17,14 +20,17 @@ import {
   scanHybridMods,
   scanLoaderMods,
   TEXTURES_DIR,
+  validateChineseDisplayName,
   verifyPassword,
+  type AccountRecord,
   type LoaderType,
 } from './store.js';
-import { yggdrasilRouter } from './yggdrasil.js';
+import { serializeVoxelHavenAccount, yggdrasilRouter } from './yggdrasil.js';
 
 const PORT = Number(process.env.PORT || 3800);
 ensureDirs();
 ensureRsaKeys();
+ensureBuiltinCapeTextures(TEXTURES_DIR);
 
 const app = express();
 const allowedOrigins = (
@@ -90,6 +96,14 @@ function isAdminToken(token: string): boolean {
   return findAdminAccountByToken(token) !== null;
 }
 
+function findPlayerAccountByToken(token: string): AccountRecord | null {
+  if (!token) return null;
+  const store = getStore();
+  const tok = store.tokens.find((t) => t.valid && t.accessToken === token);
+  if (!tok) return null;
+  return store.accounts.find((a) => a.id === tok.accountId) ?? null;
+}
+
 function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   const token = extractBearerToken(req);
   if (!token || !isAdminToken(token)) {
@@ -97,6 +111,47 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
     return;
   }
   next();
+}
+
+function requirePlayer(req: Request, res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  if (!token || !findPlayerAccountByToken(token)) {
+    res.status(401).json({ error: 'Valid player token required' });
+    return;
+  }
+  next();
+}
+
+function requireBridgeToken(req: Request, res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  const store = getStore();
+  if (!token || token !== store.bridgeToken) {
+    res.status(401).json({ error: 'Bridge token required' });
+    return;
+  }
+  next();
+}
+
+function getBaseUrl(req: Request): string {
+  return `${req.protocol}://${req.get('host')}`;
+}
+
+async function pushAccountSyncToServer(acc: AccountRecord): Promise<boolean> {
+  const res = await bridgeFetch('/api/player/sync-account', {
+    method: 'POST',
+    body: JSON.stringify({
+      uuid: acc.uuid,
+      username: acc.username,
+      displayName: acc.displayName || acc.username,
+      title: acc.title,
+      titleColor: acc.titleColor || 'b',
+      starCoins: acc.starCoins,
+      ownedCosmetics: acc.ownedCosmetics || [],
+      equippedCapeId: acc.equippedCapeId || null,
+      equippedTrailId: acc.equippedTrailId || null,
+    }),
+  });
+  return res.ok;
 }
 
 // --- Admin Auth APIs ---
@@ -340,6 +395,64 @@ app.get('/api/bridge/config', (_req: Request, res: Response) => {
   });
 });
 
+app.get('/api/bridge/personalization', async (_req: Request, res: Response) => {
+  const store = getStore();
+  const live = await bridgeFetch('/api/personalization');
+  const serverMods = await bridgeFetch('/api/server-mods');
+  res.json({
+    demoMode: !live.ok,
+    personalization: live.ok ? live.data : (store.personalization ?? defaultPersonalization()),
+    liveServerMods: serverMods.ok && Array.isArray(serverMods.data?.mods) ? serverMods.data.mods : [],
+  });
+});
+
+app.post('/api/bridge/personalization', requireAdmin, async (req: Request, res: Response) => {
+  const store = getStore();
+  const current = store.personalization ?? defaultPersonalization();
+  const body = req.body ?? {};
+  const next = {
+    welcomeTitle:
+      typeof body.welcomeTitle === 'string' && body.welcomeTitle.trim()
+        ? body.welcomeTitle.trim().slice(0, 80)
+        : current.welcomeTitle,
+    welcomeSubtitle:
+      typeof body.welcomeSubtitle === 'string'
+        ? body.welcomeSubtitle.trim().slice(0, 120)
+        : current.welcomeSubtitle,
+    tabHeader:
+      typeof body.tabHeader === 'string'
+        ? body.tabHeader.slice(0, 240)
+        : current.tabHeader,
+    tabFooter:
+      typeof body.tabFooter === 'string'
+        ? body.tabFooter.slice(0, 240)
+        : current.tabFooter,
+    chatFormatEnabled:
+      typeof body.chatFormatEnabled === 'boolean'
+        ? body.chatFormatEnabled
+        : current.chatFormatEnabled,
+    dailyCheckinBaseCoins:
+      typeof body.dailyCheckinBaseCoins === 'number'
+        ? Math.max(0, Math.min(10000, Math.round(body.dailyCheckinBaseCoins)))
+        : current.dailyCheckinBaseCoins,
+    nickChangeCostCoins:
+      typeof body.nickChangeCostCoins === 'number'
+        ? Math.max(0, Math.min(10000, Math.round(body.nickChangeCostCoins)))
+        : current.nickChangeCostCoins,
+    excludedClientMods: Array.isArray(body.excludedClientMods)
+      ? body.excludedClientMods.map((s: unknown) => String(s).trim()).filter(Boolean)
+      : current.excludedClientMods,
+  };
+  store.personalization = next;
+  saveStore(store);
+
+  const live = await bridgeFetch('/api/personalization', {
+    method: 'POST',
+    body: JSON.stringify(next),
+  });
+  res.json({ ok: true, syncedLive: live.ok, personalization: next });
+});
+
 // --- Accounts & Skin Station APIs ---
 app.get('/api/accounts', (_req: Request, res: Response) => {
   const store = getStore();
@@ -347,11 +460,16 @@ app.get('/api/accounts', (_req: Request, res: Response) => {
     accounts: store.accounts.map((a) => ({
       id: a.id,
       username: a.username,
+      displayName: a.displayName || a.username,
       uuid: a.uuid,
       uuidNoDash: a.uuidNoDash,
       role: a.role,
       title: a.title,
+      titleColor: a.titleColor || 'b',
       starCoins: a.starCoins,
+      ownedCosmetics: a.ownedCosmetics || [],
+      equippedCapeId: a.equippedCapeId || null,
+      equippedTrailId: a.equippedTrailId || null,
       skinUrl: a.skinHash ? `/textures/${a.skinHash}.png` : null,
       skinModel: a.skinModel || 'default',
       capeUrl: a.capeHash ? `/textures/${a.capeHash}.png` : null,
@@ -361,45 +479,333 @@ app.get('/api/accounts', (_req: Request, res: Response) => {
 });
 
 app.post('/api/accounts/register', (req: Request, res: Response) => {
-  const { username, password, title } = req.body ?? {};
-  const cleanName = String(username || '').trim();
-  if (!/^[a-zA-Z0-9_]{3,16}$/.test(cleanName)) {
-    res.status(400).json({ error: '用户名需为 3–16 位字母、数字或下划线' });
-    return;
-  }
+  const { username, displayName, password, title } = req.body ?? {};
   if (!password || String(password).length < 6) {
     res.status(400).json({ error: '密码长度至少 6 位' });
     return;
   }
+
   const store = getStore();
-  if (store.accounts.some((a) => a.username.toLowerCase() === cleanName.toLowerCase())) {
-    res.status(409).json({ error: '该用户名已被注册' });
+  const existingUsernames = new Set(store.accounts.map((a) => a.username.toLowerCase()));
+  const existingDisplayNames = new Set(
+    store.accounts.map((a) => (a.displayName || a.username).toLowerCase()),
+  );
+
+  let finalDisplayName: string | undefined;
+  if (typeof displayName === 'string' && displayName.trim()) {
+    const check = validateChineseDisplayName(displayName);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    if (existingDisplayNames.has(check.value.toLowerCase())) {
+      res.status(409).json({ error: '该中文昵称已被使用，请换一个' });
+      return;
+    }
+    finalDisplayName = check.value;
+  }
+
+  const derived = deriveProtocolUsername(
+    typeof username === 'string' ? username : undefined,
+    finalDisplayName,
+    existingUsernames,
+  );
+  if (!derived.ok) {
+    res.status(400).json({ error: derived.error });
     return;
   }
+
+  const finalName = derived.username;
+  if (!finalDisplayName) {
+    finalDisplayName = finalName;
+  }
+
   const pw = hashPassword(String(password));
   const uuid = crypto.randomUUID();
-  const acc = {
+  const uuidNoDash = uuid.replaceAll('-', '');
+  const acc: AccountRecord = {
     id: crypto.randomUUID(),
-    username: cleanName,
+    username: finalName,
+    displayName: finalDisplayName,
     passwordHash: pw.hash,
     passwordSalt: pw.salt,
     uuid,
-    uuidNoDash: uuid.replaceAll('-', ''),
-    role: 'player' as const,
-    title: String(title || '初来乍到').slice(0, 16),
+    uuidNoDash,
+    role: 'player',
+    title: String(title || '初来乍到').trim().slice(0, 16) || '初来乍到',
+    titleColor: 'b',
     starCoins: 100,
-    skinModel: 'default' as const,
+    skinModel: 'default',
+    ownedCosmetics: [],
+    equippedCapeId: null,
+    equippedTrailId: null,
     createdAt: new Date().toISOString(),
   };
+
+  // Auto-issue Yggdrasil accessToken so Launcher can register & log in seamlessly.
+  const accessToken = crypto.randomBytes(32).toString('hex');
+  const clientToken = crypto.randomUUID().replaceAll('-', '');
   store.accounts.push(acc);
+  store.tokens.push({
+    accessToken,
+    clientToken,
+    accountId: acc.id,
+    uuidNoDash: acc.uuidNoDash,
+    createdAt: Date.now(),
+    valid: true,
+  });
   saveStore(store);
+
   res.status(201).json({
     id: acc.id,
     username: acc.username,
+    displayName: acc.displayName,
     uuid: acc.uuid,
     uuidNoDash: acc.uuidNoDash,
     title: acc.title,
+    titleColor: acc.titleColor,
     starCoins: acc.starCoins,
+    accessToken,
+    clientToken,
+    yggdrasilUrl: `${getBaseUrl(req)}/api/yggdrasil`,
+    voxelhaven: serializeVoxelHavenAccount(acc),
+  });
+});
+
+// --- Player Self-Service & Unified StarCoin Cosmetics Shop ---
+app.get('/api/player/me', requirePlayer, (req: Request, res: Response) => {
+  const acc = findPlayerAccountByToken(extractBearerToken(req))!;
+  res.json({
+    uuid: acc.uuid,
+    uuidNoDash: acc.uuidNoDash,
+    ...serializeVoxelHavenAccount(acc),
+  });
+});
+
+app.patch('/api/player/profile', requirePlayer, async (req: Request, res: Response) => {
+  const acc = findPlayerAccountByToken(extractBearerToken(req))!;
+  const store = getStore();
+  const { displayName, title } = req.body ?? {};
+
+  if (typeof displayName === 'string' && displayName.trim()) {
+    const check = validateChineseDisplayName(displayName);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    const conflict = store.accounts.some(
+      (a) =>
+        a.id !== acc.id &&
+        (a.displayName || a.username).toLowerCase() === check.value.toLowerCase(),
+    );
+    if (conflict) {
+      res.status(409).json({ error: '该中文昵称已被其他玩家使用' });
+      return;
+    }
+    acc.displayName = check.value;
+  }
+
+  if (typeof title === 'string' && title.trim()) {
+    const cleanTitle = title.replaceAll('§', '').trim().slice(0, 16);
+    if (cleanTitle) {
+      acc.title = cleanTitle;
+    }
+  }
+
+  saveStore(store);
+  const syncedLive = await pushAccountSyncToServer(acc);
+  res.json({
+    ok: true,
+    syncedLive,
+    profile: {
+      uuid: acc.uuid,
+      uuidNoDash: acc.uuidNoDash,
+      ...serializeVoxelHavenAccount(acc),
+    },
+  });
+});
+
+app.get('/api/shop/catalog', (req: Request, res: Response) => {
+  res.json(getCosmeticsCatalog(getBaseUrl(req), TEXTURES_DIR));
+});
+
+app.post('/api/shop/buy', requirePlayer, async (req: Request, res: Response) => {
+  const acc = findPlayerAccountByToken(extractBearerToken(req))!;
+  const { itemId, autoEquip = true } = req.body ?? {};
+  const item = findCosmeticItem(String(itemId || ''));
+  if (!item) {
+    res.status(404).json({ error: '未找到该商城物品' });
+    return;
+  }
+  const owned = new Set(acc.ownedCosmetics || []);
+  if (owned.has(item.id)) {
+    res.status(409).json({ error: `你已拥有「${item.name}」` });
+    return;
+  }
+  if (acc.starCoins < item.price) {
+    res.status(400).json({ error: `星币不足！需要 ${item.price}，当前仅剩 ${acc.starCoins}` });
+    return;
+  }
+
+  const store = getStore();
+  acc.starCoins -= item.price;
+  owned.add(item.id);
+  acc.ownedCosmetics = [...owned];
+
+  if (autoEquip) {
+    if (item.type === 'cape') {
+      acc.equippedCapeId = item.id;
+      acc.capeHash = item.textureHash;
+    } else if (item.type === 'trail') {
+      acc.equippedTrailId = item.id;
+    } else if (item.type === 'title' && item.titleText) {
+      acc.title = item.titleText;
+      acc.titleColor = item.titleColor || 'b';
+    }
+  }
+
+  saveStore(store);
+  const syncedLive = await pushAccountSyncToServer(acc);
+  res.json({
+    ok: true,
+    syncedLive,
+    purchased: item.id,
+    profile: {
+      uuid: acc.uuid,
+      uuidNoDash: acc.uuidNoDash,
+      ...serializeVoxelHavenAccount(acc),
+    },
+  });
+});
+
+app.post('/api/shop/equip', requirePlayer, async (req: Request, res: Response) => {
+  const acc = findPlayerAccountByToken(extractBearerToken(req))!;
+  const { type, itemId } = req.body ?? {};
+  if (type !== 'cape' && type !== 'trail' && type !== 'title') {
+    res.status(400).json({ error: '非法装扮类型，仅支持 cape / trail / title' });
+    return;
+  }
+  const store = getStore();
+  const owned = new Set(acc.ownedCosmetics || []);
+
+  if (!itemId) {
+    if (type === 'cape') {
+      acc.equippedCapeId = null;
+      acc.capeHash = undefined;
+    } else if (type === 'trail') {
+      acc.equippedTrailId = null;
+    }
+  } else {
+    const item = findCosmeticItem(String(itemId));
+    if (!item || item.type !== type) {
+      res.status(404).json({ error: '未找到指定装扮' });
+      return;
+    }
+    if (!owned.has(item.id)) {
+      res.status(403).json({ error: `尚未购买「${item.name}」` });
+      return;
+    }
+    if (type === 'cape') {
+      acc.equippedCapeId = item.id;
+      acc.capeHash = item.textureHash;
+    } else if (type === 'trail') {
+      acc.equippedTrailId = item.id;
+    } else if (type === 'title' && item.titleText) {
+      acc.title = item.titleText;
+      acc.titleColor = item.titleColor || 'b';
+    }
+  }
+
+  saveStore(store);
+  const syncedLive = await pushAccountSyncToServer(acc);
+  res.json({
+    ok: true,
+    syncedLive,
+    profile: {
+      uuid: acc.uuid,
+      uuidNoDash: acc.uuidNoDash,
+      ...serializeVoxelHavenAccount(acc),
+    },
+  });
+});
+
+// --- Internal MC Server <-> Account Center Sync APIs (protected by bridgeToken) ---
+app.get('/api/internal/account/:uuid', requireBridgeToken, (req: Request, res: Response) => {
+  const store = getStore();
+  const raw = String(req.params.uuid).replaceAll('-', '').toLowerCase();
+  const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === raw);
+  if (!acc) {
+    res.status(404).json({ error: 'Account not found' });
+    return;
+  }
+  res.json({
+    uuid: acc.uuid,
+    uuidNoDash: acc.uuidNoDash,
+    ...serializeVoxelHavenAccount(acc),
+  });
+});
+
+app.post('/api/internal/account/:uuid/sync', requireBridgeToken, (req: Request, res: Response) => {
+  const store = getStore();
+  const raw = String(req.params.uuid).replaceAll('-', '').toLowerCase();
+  const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === raw);
+  if (!acc) {
+    res.status(404).json({ error: 'Account not found' });
+    return;
+  }
+  const body = req.body ?? {};
+  if (typeof body.displayName === 'string' && body.displayName.trim()) {
+    const check = validateChineseDisplayName(body.displayName);
+    if (check.ok) {
+      const conflict = store.accounts.some(
+        (a) => a.id !== acc.id && (a.displayName || a.username).toLowerCase() === check.value.toLowerCase(),
+      );
+      if (!conflict) acc.displayName = check.value;
+    }
+  }
+  if (typeof body.title === 'string' && body.title.trim()) {
+    acc.title = body.title.replaceAll('§', '').trim().slice(0, 16);
+  }
+  if (typeof body.titleColor === 'string' && /^[0-9a-f]$/i.test(body.titleColor)) {
+    acc.titleColor = body.titleColor.toLowerCase();
+  }
+  if (typeof body.starCoins === 'number' && Number.isFinite(body.starCoins)) {
+    acc.starCoins = Math.max(0, Math.round(body.starCoins));
+  } else if (typeof body.deltaCoins === 'number' && Number.isFinite(body.deltaCoins)) {
+    acc.starCoins = Math.max(0, Math.round(acc.starCoins + body.deltaCoins));
+  }
+  if (Array.isArray(body.ownedCosmetics)) {
+    const merged = new Set([...(acc.ownedCosmetics || []), ...body.ownedCosmetics.map(String)]);
+    acc.ownedCosmetics = [...merged];
+  }
+  if (body.equippedCapeId !== undefined) {
+    if (body.equippedCapeId === null || body.equippedCapeId === '') {
+      acc.equippedCapeId = null;
+      acc.capeHash = undefined;
+    } else {
+      const cape = findCosmeticItem(String(body.equippedCapeId));
+      if (cape && cape.type === 'cape') {
+        acc.equippedCapeId = cape.id;
+        acc.capeHash = cape.textureHash;
+      }
+    }
+  }
+  if (body.equippedTrailId !== undefined) {
+    if (body.equippedTrailId === null || body.equippedTrailId === '') {
+      acc.equippedTrailId = null;
+    } else {
+      const trail = findCosmeticItem(String(body.equippedTrailId));
+      if (trail && trail.type === 'trail') {
+        acc.equippedTrailId = trail.id;
+      }
+    }
+  }
+  saveStore(store);
+  res.json({
+    ok: true,
+    uuid: acc.uuid,
+    uuidNoDash: acc.uuidNoDash,
+    ...serializeVoxelHavenAccount(acc),
   });
 });
 
@@ -461,7 +867,15 @@ app.post('/api/accounts/:uuid/cape', upload.single('file'), (req: Request, res: 
 });
 
 // --- Distribution Manifest Center ---
-app.get('/api/distribution/manifest/:loader', (req: Request, res: Response) => {
+function isModCompatibleWithLoader(modLoader: string | undefined, loader: LoaderType): boolean {
+  const norm = (modLoader || 'unknown').toLowerCase();
+  if (loader === 'hybrid') {
+    return norm === 'hybrid-core' || norm === 'neoforge' || norm === 'fabric' || norm === 'dual';
+  }
+  return norm === loader || norm === 'dual';
+}
+
+app.get('/api/distribution/manifest/:loader', async (req: Request, res: Response) => {
   if (!isLoaderType(req.params.loader)) {
     res.status(400).json({ error: '非法 loader，仅支持 hybrid / neoforge / fabric' });
     return;
@@ -469,16 +883,102 @@ app.get('/api/distribution/manifest/:loader', (req: Request, res: Response) => {
   const loader = req.params.loader;
   const store = getStore();
   const manifest = store.manifests[loader];
-  const baseUrl = `${req.protocol}://${req.get('host')}`;
+  const baseUrl = getBaseUrl(req);
+  const excluded = new Set(store.personalization?.excludedClientMods || []);
+
+  const publicMods: Array<Record<string, unknown>> = manifest.mods.map(
+    ({ sourcePath: _sp, ...publicMod }) => ({
+      ...publicMod,
+      source: publicMod.uploaded ? 'panel-upload' : 'panel-builtin',
+      downloadUrl: `${baseUrl}/api/distribution/files/${encodeURIComponent(publicMod.fileName)}`,
+    }),
+  );
+
+  // Merge live server-installed mods as required client downloads.
+  const seenFiles = new Set(publicMods.map((m) => String(m.fileName)));
+  const seenHashes = new Set(publicMods.map((m) => String(m.sha256 || '').toLowerCase()));
+  let serverLiveOnline = false;
+
+  const liveServerMods = await bridgeFetch('/api/server-mods');
+  if (liveServerMods.ok && Array.isArray(liveServerMods.data?.mods)) {
+    serverLiveOnline = true;
+    for (const sMod of liveServerMods.data.mods) {
+      const fileName = String(sMod.fileName || '');
+      const sha256 = String(sMod.sha256 || '').toLowerCase();
+      if (!fileName || !fileName.toLowerCase().endsWith('.jar') || excluded.has(fileName)) continue;
+      if (!isModCompatibleWithLoader(sMod.modLoader, loader)) continue;
+      if (seenFiles.has(fileName) || (sha256 && seenHashes.has(sha256))) {
+        // Mark matching existing entries as required when the live server runs them.
+        const match = publicMods.find(
+          (m) => m.fileName === fileName || (sha256 && String(m.sha256 || '').toLowerCase() === sha256),
+        );
+        if (match) {
+          match.required = true;
+          match.enabled = true;
+        }
+        continue;
+      }
+      seenFiles.add(fileName);
+      if (sha256) seenHashes.add(sha256);
+      publicMods.push({
+        id: String(sMod.id || `server-${fileName}`),
+        name: String(sMod.name || fileName),
+        fileName,
+        version: String(sMod.version || '1.0.0'),
+        size: Number(sMod.size || 0),
+        sha256,
+        required: true,
+        enabled: true,
+        category: 'module',
+        modLoader: String(sMod.modLoader || 'unknown'),
+        uploaded: false,
+        source: 'server-live',
+        description: String(sMod.description || '服务端已安装必需模组，启动时将自动拉取至本地'),
+        downloadUrl: `${baseUrl}/api/distribution/server-mods/${encodeURIComponent(fileName)}`,
+      });
+    }
+  }
+
   res.json({
     ...manifest,
+    serverLiveOnline,
     yggdrasilUrl: `${baseUrl}/api/yggdrasil`,
     serverName: store.serverName,
-    mods: manifest.mods.map(({ sourcePath: _sp, ...publicMod }) => ({
-      ...publicMod,
-      downloadUrl: `${baseUrl}/api/distribution/files/${encodeURIComponent(publicMod.fileName)}`,
-    })),
+    mods: publicMods,
   });
+});
+
+app.get('/api/distribution/server-mods/:filename', async (req: Request, res: Response) => {
+  const rawName = String(req.params.filename || '');
+  const fileName = path.basename(rawName);
+  if (fileName !== rawName || !fileName.toLowerCase().endsWith('.jar')) {
+    res.status(400).json({ error: '非法模组文件名' });
+    return;
+  }
+  const store = getStore();
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30_000);
+    const upstream = await fetch(
+      `${store.bridgeUrl}/api/server-mods/download/${encodeURIComponent(fileName)}`,
+      {
+        signal: controller.signal,
+        headers: { Authorization: `Bearer ${store.bridgeToken}` },
+      },
+    );
+    clearTimeout(timer);
+    if (!upstream.ok) {
+      res.status(upstream.status === 404 ? 404 : 502).json({ error: '服务端未提供该模组文件' });
+      return;
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    res.setHeader('Content-Type', 'application/java-archive');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName.replace(/"/g, '')}"`);
+    res.setHeader('Content-Length', String(buf.byteLength));
+    res.send(buf);
+  } catch {
+    res.status(502).json({ error: '无法从 MC 服务端拉取模组（桥接离线）' });
+  }
 });
 
 app.post('/api/distribution/mods/scan', requireAdmin, (_req: Request, res: Response) => {
