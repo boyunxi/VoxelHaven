@@ -9,6 +9,7 @@ import {
   Send,
   Shield,
   Sliders,
+  Sparkles,
   Terminal,
   Upload,
   Users,
@@ -16,7 +17,7 @@ import {
 import { SkinPreview } from './SkinPreview';
 
 type ThemeId = 'CLASSIC_OAK' | 'DEEPSLATE_NIGHT' | 'AMBER_FORGE' | 'EMERALD_VALE';
-type TabId = 'dashboard' | 'players' | 'modules' | 'yggdrasil' | 'distribution';
+type TabId = 'dashboard' | 'players' | 'modules' | 'personalization' | 'yggdrasil' | 'distribution';
 
 const THEMES: Array<{ id: ThemeId; label: string; swatch: string }> = [
   { id: 'CLASSIC_OAK', label: '经典橡木', swatch: '#e8b94c' },
@@ -56,14 +57,28 @@ interface LogEntry {
 interface Account {
   id: string;
   username: string;
+  displayName?: string;
   uuid: string;
   uuidNoDash: string;
   role: string;
   title: string;
   starCoins: number;
+  equippedCapeId?: string | null;
+  equippedTrailId?: string | null;
   skinUrl: string | null;
   skinModel: 'default' | 'slim';
   capeUrl: string | null;
+}
+
+interface PersonalizationConfig {
+  welcomeTitle: string;
+  welcomeSubtitle: string;
+  tabHeader: string;
+  tabFooter: string;
+  chatFormatEnabled: boolean;
+  dailyCheckinBaseCoins: number;
+  nickChangeCostCoins: number;
+  excludedClientMods: string[];
 }
 
 interface ModuleItem {
@@ -128,6 +143,19 @@ export default function App() {
   const [bridgeUrl, setBridgeUrl] = useState('http://127.0.0.1:25580');
   const [bridgeToken, setBridgeToken] = useState('');
 
+  // Personalization form
+  const [personalization, setPersonalization] = useState<PersonalizationConfig>({
+    welcomeTitle: '§6✦ 体素秘境 VoxelHaven',
+    welcomeSubtitle: '§7欢迎回来，§e{name} §7· 当前星币 §6{coins}',
+    tabHeader: '§6✦ §lVoxelHaven · 体素秘境 §6✦\n§7玩家: §e{name} §7| 星币: §6{coins}',
+    tabFooter: '§7在线: §a{online}/{max} §7| TPS: §b{tps} §7| 输入 §e/vh shop §7打开商城',
+    chatFormatEnabled: true,
+    dailyCheckinBaseCoins: 30,
+    nickChangeCostCoins: 0,
+    excludedClientMods: [],
+  });
+  const [liveServerMods, setLiveServerMods] = useState<any[]>([]);
+
   // Admin auth state
   const [adminToken, setAdminToken] = useState<string>(
     () => sessionStorage.getItem('vh_admin_token') || '',
@@ -186,7 +214,7 @@ export default function App() {
   }, [theme]);
 
   const loadAll = useCallback(async () => {
-    const [st, lg, pl, ws, md, ac, cf] = await Promise.all([
+    const [st, lg, pl, ws, md, ac, cf, pz] = await Promise.all([
       fetch('/api/bridge/status').then((r) => r.json()),
       fetch('/api/bridge/logs').then((r) => r.json()),
       fetch('/api/bridge/players').then((r) => r.json()),
@@ -194,6 +222,7 @@ export default function App() {
       fetch('/api/bridge/modules').then((r) => r.json()),
       fetch('/api/accounts').then((r) => r.json()),
       fetch('/api/bridge/config').then((r) => r.json()),
+      fetch('/api/bridge/personalization').then((r) => r.json()),
     ]);
     setStatus(st);
     setLogs(lg.logs || []);
@@ -202,6 +231,8 @@ export default function App() {
     setModules(md.modules || []);
     setAccounts(ac.accounts || []);
     if (cf?.bridgeUrl) setBridgeUrl(cf.bridgeUrl);
+    if (pz?.personalization) setPersonalization(pz.personalization);
+    if (Array.isArray(pz?.liveServerMods)) setLiveServerMods(pz.liveServerMods);
   }, []);
 
   const loadManifest = useCallback(async (loader: LoaderChoice) => {
@@ -421,10 +452,26 @@ export default function App() {
     loadAll();
   };
 
+  const savePersonalization = async () => {
+    const res = await fetch('/api/bridge/personalization', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(personalization),
+    });
+    if (res.status === 401) {
+      showToast('请先登录管理员账号');
+      return;
+    }
+    const data = await res.json();
+    showToast(data.syncedLive ? '服务端个性化已热生效并推送全服！' : '已保存配置（服务端离线，启动后自动应用）');
+    loadAll();
+  };
+
   const navItems: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
     { id: 'dashboard', label: '总览与控制台', icon: <Terminal className="w-4 h-4" /> },
     { id: 'players', label: '玩家与界碑', icon: <Users className="w-4 h-4" /> },
     { id: 'modules', label: '模组工坊管控', icon: <Sliders className="w-4 h-4" /> },
+    { id: 'personalization', label: '服务端个性化', icon: <Sparkles className="w-4 h-4" /> },
     { id: 'yggdrasil', label: '外置登录与皮肤站', icon: <Shield className="w-4 h-4" /> },
     { id: 'distribution', label: '客户端分发中心', icon: <Package className="w-4 h-4" /> },
   ];
@@ -711,13 +758,19 @@ export default function App() {
                   <div key={p.uuid} className="pixel-well p-3 flex items-center justify-between gap-2">
                     <div>
                       <div className="font-semibold text-sm flex items-center gap-2">
-                        <span>{p.name}</span>
+                        <span>{p.displayName || p.name}</span>
+                        {p.displayName && p.displayName !== p.name && (
+                          <span className="text-[11px] font-pixel opacity-70">({p.name})</span>
+                        )}
                         <span className="text-xs px-1.5 py-0.5 border border-black bg-black/30" style={{ color: 'var(--vh-accent)' }}>
                           {p.title}
                         </span>
                       </div>
                       <div className="text-xs mt-1 font-pixel" style={{ color: 'var(--vh-muted)' }}>
-                        星币: {p.starCoins} · XYZ ({p.x}, {p.y}, {p.z})
+                        星币: {p.starCoins}
+                        {p.equippedCapeId ? ` · 披风: ${p.equippedCapeId}` : ''}
+                        {p.equippedTrailId ? ` · 光环: ${p.equippedTrailId}` : ''}
+                        {` · XYZ (${p.x}, ${p.y}, ${p.z})`}
                       </div>
                     </div>
                     <span className="text-xs font-pixel" style={{ color: p.online ? '#53e08e' : 'var(--vh-muted)' }}>
@@ -780,6 +833,126 @@ export default function App() {
                 </div>
               </div>
             ))}
+          </div>
+        )}
+
+        {/* TAB 3.5: SERVER PERSONALIZATION */}
+        {tab === 'personalization' && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="pixel-panel p-4 space-y-3">
+              <h2 className="text-sm font-semibold flex items-center gap-2">
+                <Sparkles className="w-4 h-4" style={{ color: 'var(--vh-accent)' }} />
+                欢迎语 / Tab 列表 / 聊天与签到热配置
+              </h2>
+              <div className="space-y-2 text-xs">
+                <label className="block">
+                  <span style={{ color: 'var(--vh-muted)' }}>进服大标题 (支持 § 颜色码与 {'{name}'}/{'{coins}'})</span>
+                  <input
+                    value={personalization.welcomeTitle}
+                    onChange={(e) => setPersonalization({ ...personalization, welcomeTitle: e.target.value })}
+                    className="mt-1 w-full px-2.5 py-1.5 bg-black/35 border border-black outline-none"
+                  />
+                </label>
+                <label className="block">
+                  <span style={{ color: 'var(--vh-muted)' }}>进服副标题</span>
+                  <input
+                    value={personalization.welcomeSubtitle}
+                    onChange={(e) => setPersonalization({ ...personalization, welcomeSubtitle: e.target.value })}
+                    className="mt-1 w-full px-2.5 py-1.5 bg-black/35 border border-black outline-none"
+                  />
+                </label>
+                <label className="block">
+                  <span style={{ color: 'var(--vh-muted)' }}>Tab 列表顶部 ({'{name}'} / {'{coins}'})</span>
+                  <textarea
+                    rows={2}
+                    value={personalization.tabHeader}
+                    onChange={(e) => setPersonalization({ ...personalization, tabHeader: e.target.value })}
+                    className="mt-1 w-full px-2.5 py-1.5 bg-black/35 border border-black outline-none"
+                  />
+                </label>
+                <label className="block">
+                  <span style={{ color: 'var(--vh-muted)' }}>Tab 列表底部 ({'{online}'}/{'{max}'}/{'{tps}'})</span>
+                  <textarea
+                    rows={2}
+                    value={personalization.tabFooter}
+                    onChange={(e) => setPersonalization({ ...personalization, tabFooter: e.target.value })}
+                    className="mt-1 w-full px-2.5 py-1.5 bg-black/35 border border-black outline-none"
+                  />
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="block">
+                    <span style={{ color: 'var(--vh-muted)' }}>每日签到基础星币</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={10000}
+                      value={personalization.dailyCheckinBaseCoins}
+                      onChange={(e) =>
+                        setPersonalization({ ...personalization, dailyCheckinBaseCoins: Number(e.target.value) })
+                      }
+                      className="mt-1 w-full px-2.5 py-1.5 bg-black/35 border border-black outline-none"
+                    />
+                  </label>
+                  <label className="block">
+                    <span style={{ color: 'var(--vh-muted)' }}>中文改名费用 (星币)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={10000}
+                      value={personalization.nickChangeCostCoins}
+                      onChange={(e) =>
+                        setPersonalization({ ...personalization, nickChangeCostCoins: Number(e.target.value) })
+                      }
+                      className="mt-1 w-full px-2.5 py-1.5 bg-black/35 border border-black outline-none"
+                    />
+                  </label>
+                </div>
+                <label className="flex items-center gap-2 pt-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={personalization.chatFormatEnabled}
+                    onChange={(e) =>
+                      setPersonalization({ ...personalization, chatFormatEnabled: e.target.checked })
+                    }
+                  />
+                  <span>启用聊天魔改格式：[称号] 中文名 » 消息</span>
+                </label>
+              </div>
+              <button onClick={savePersonalization} className="w-full pixel-btn-accent py-2 text-xs">
+                保存并热推送至在线服务端
+              </button>
+            </div>
+
+            <div className="pixel-panel p-4 space-y-3">
+              <h2 className="text-sm font-semibold flex items-center gap-2">
+                <Package className="w-4 h-4" style={{ color: 'var(--vh-accent)' }} />
+                服务端实时模组清单（自动下发客户端必装）
+              </h2>
+              <p className="text-xs" style={{ color: 'var(--vh-muted)' }}>
+                客户端启动器开启「自动直连」时，会通过分发中心代理自动拉取以下服务端已安装模组并做 SHA-256 校验（无需暴露 bridgeToken）。
+              </p>
+              <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                {liveServerMods.length === 0 ? (
+                  <div className="pixel-well p-3 text-xs" style={{ color: 'var(--vh-muted)' }}>
+                    当前未连接到实时 MC 服务端（启动后自动扫描 mods/ 并展示）。
+                  </div>
+                ) : (
+                  liveServerMods.map((m) => (
+                    <div key={m.fileName} className="pixel-well p-2.5 flex items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0">
+                        <div className="font-semibold truncate">{m.name || m.fileName}</div>
+                        <div className="font-pixel text-[11px] truncate opacity-75">
+                          {m.fileName} · {String(m.sha256 || '').slice(0, 12)}...
+                        </div>
+                      </div>
+                      <span className="px-1.5 py-0.5 border border-black bg-black/35 font-pixel text-[10px]" style={{ color: 'var(--vh-accent)' }}>
+                        {String(m.modLoader || 'mod').toUpperCase()}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
           </div>
         )}
 
