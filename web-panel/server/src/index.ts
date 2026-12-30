@@ -13,6 +13,7 @@ import {
   deriveProtocolUsername,
   ensureDirs,
   ensureRsaKeys,
+  EXTRAS_UPLOAD_DIR,
   findIdentityConflict,
   getStore,
   hashPassword,
@@ -24,8 +25,14 @@ import {
   validateChineseDisplayName,
   verifyPassword,
   type AccountRecord,
+  type ClientExtraFile,
   type LoaderType,
 } from './store.js';
+import {
+  normalizeSkinModel,
+  validateClientExtraUpload,
+  validatePngTexture,
+} from './textureValidation.js';
 import { serializeVoxelHavenAccount, yggdrasilRouter } from './yggdrasil.js';
 
 const PORT = Number(process.env.PORT || 3800);
@@ -55,7 +62,12 @@ app.use(
 );
 app.use(express.json({ limit: '5mb' }));
 
-// Static textures for skins & capes
+// Static textures for skins & capes (public CORS/CORP only for /textures)
+app.use('/textures', (_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  next();
+});
 app.use('/textures', express.static(TEXTURES_DIR));
 
 // Yggdrasil external auth & skin protocol
@@ -72,6 +84,71 @@ const modUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 50 * 1024 * 1024 },
 });
+
+// Upload storage for client resourcepacks / preset configs
+const extraUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 30 * 1024 * 1024 },
+});
+
+function singleSkinUpload(req: Request, res: Response, next: NextFunction): void {
+  upload.single('file')(req, res, (err: unknown) => {
+    if (err) {
+      res.status(400).json({ error: '纹理文件上传失败（需为不超过 2 MB 的 PNG 文件）' });
+      return;
+    }
+    next();
+  });
+}
+
+function optionalSkinUpload(req: Request, res: Response, next: NextFunction): void {
+  if (!req.is('multipart/form-data')) {
+    next();
+    return;
+  }
+  singleSkinUpload(req, res, next);
+}
+
+function singleExtraUpload(req: Request, res: Response, next: NextFunction): void {
+  extraUpload.single('file')(req, res, (err: unknown) => {
+    if (err) {
+      res.status(400).json({ error: '文件上传失败（需为不超过 30 MB 的合法文件）' });
+      return;
+    }
+    next();
+  });
+}
+
+function isPathInsideDir(filePath: string, baseDir: string): boolean {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(filePath);
+  return resolvedTarget === resolvedBase || resolvedTarget.startsWith(resolvedBase + path.sep);
+}
+
+function parseBoolField(raw: unknown, fallback: boolean): boolean {
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase();
+    if (lower === 'true' || lower === '1' || lower === 'yes' || lower === 'on') return true;
+    if (lower === 'false' || lower === '0' || lower === 'no' || lower === 'off') return false;
+  }
+  return fallback;
+}
+
+function serializePublicExtra(extra: ClientExtraFile, baseUrl: string) {
+  const { sourcePath: _sp, ...pub } = extra;
+  return {
+    ...pub,
+    downloadUrl: `${baseUrl}/api/distribution/extras/files/${encodeURIComponent(extra.id)}`,
+  };
+}
+
+function getAvailableClientExtras(store: ReturnType<typeof getStore>): ClientExtraFile[] {
+  const list = Array.isArray(store.clientExtras) ? store.clientExtras : [];
+  return list.filter(
+    (item) => isPathInsideDir(item.sourcePath, EXTRAS_UPLOAD_DIR) && fs.existsSync(item.sourcePath),
+  );
+}
 
 function isLoaderType(raw: unknown): raw is LoaderType {
   return raw === 'hybrid' || raw === 'fabric' || raw === 'neoforge';
@@ -118,6 +195,39 @@ function requirePlayer(req: Request, res: Response, next: NextFunction): void {
   const token = extractBearerToken(req);
   if (!token || !findPlayerAccountByToken(token)) {
     res.status(401).json({ error: 'Valid player token required' });
+    return;
+  }
+  next();
+}
+
+function authorizeAdminOrTargetAccount(
+  req: Request,
+  res: Response,
+  targetUuidNoDash: string,
+): boolean {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: '请先登录管理员或本人账号' });
+    return false;
+  }
+  if (isAdminToken(token)) {
+    return true;
+  }
+  const player = findPlayerAccountByToken(token);
+  if (!player) {
+    res.status(401).json({ error: '请先登录管理员或本人账号' });
+    return false;
+  }
+  if (player.uuidNoDash.toLowerCase() === targetUuidNoDash.toLowerCase()) {
+    return true;
+  }
+  res.status(403).json({ error: '无权修改其他账号的外观纹理' });
+  return false;
+}
+
+function requireAdminOrTargetAccount(req: Request, res: Response, next: NextFunction): void {
+  const target = String(req.params.uuid || '').replaceAll('-', '').toLowerCase();
+  if (!authorizeAdminOrTargetAccount(req, res, target)) {
     return;
   }
   next();
@@ -695,6 +805,95 @@ app.patch('/api/player/profile', requirePlayer, async (req: Request, res: Respon
   });
 });
 
+app.post('/api/player/skin', requirePlayer, optionalSkinUpload, (req: Request, res: Response) => {
+  const acc = findPlayerAccountByToken(extractBearerToken(req))!;
+  let buf: Buffer | null = null;
+
+  if (req.file) {
+    buf = req.file.buffer;
+  } else if (typeof req.body?.pngBase64 === 'string') {
+    const rawStr = req.body.pngBase64.trim();
+    const stripped = rawStr.replace(/^data:image\/png;base64,/i, '');
+    if (!stripped) {
+      res.status(400).json({ error: '皮肤图片数据不能为空' });
+      return;
+    }
+    if (stripped.length > 3 * 1024 * 1024) {
+      res.status(400).json({ error: '皮肤图片 Base64 数据超过 3 MB 限制' });
+      return;
+    }
+    buf = Buffer.from(stripped, 'base64');
+  } else {
+    res.status(400).json({ error: '请上传 PNG 皮肤文件或提供 pngBase64' });
+    return;
+  }
+
+  const check = validatePngTexture(buf, 'skin');
+  if (!check.ok) {
+    res.status(400).json({ error: check.error });
+    return;
+  }
+
+  const store = getStore();
+  const hash = crypto.createHash('sha256').update(buf).digest('hex');
+  fs.writeFileSync(path.join(TEXTURES_DIR, `${hash}.png`), buf);
+  acc.skinHash = hash;
+  acc.skinModel = normalizeSkinModel(req.body?.model);
+  bumpAccountVersion(acc);
+  saveStore(store);
+
+  res.json({
+    ok: true,
+    skinUrl: `/textures/${hash}.png`,
+    skinModel: acc.skinModel,
+    profile: {
+      uuid: acc.uuid,
+      uuidNoDash: acc.uuidNoDash,
+      ...serializeVoxelHavenAccount(acc),
+    },
+  });
+});
+
+app.patch('/api/player/skin-model', requirePlayer, (req: Request, res: Response) => {
+  const model = req.body?.model;
+  if (model !== 'default' && model !== 'slim') {
+    res.status(400).json({ error: '非法皮肤模型，仅支持 default 或 slim' });
+    return;
+  }
+  const acc = findPlayerAccountByToken(extractBearerToken(req))!;
+  const store = getStore();
+  acc.skinModel = model;
+  bumpAccountVersion(acc);
+  saveStore(store);
+
+  res.json({
+    ok: true,
+    skinModel: acc.skinModel,
+    profile: {
+      uuid: acc.uuid,
+      uuidNoDash: acc.uuidNoDash,
+      ...serializeVoxelHavenAccount(acc),
+    },
+  });
+});
+
+app.delete('/api/player/skin', requirePlayer, (req: Request, res: Response) => {
+  const acc = findPlayerAccountByToken(extractBearerToken(req))!;
+  const store = getStore();
+  acc.skinHash = undefined;
+  bumpAccountVersion(acc);
+  saveStore(store);
+
+  res.json({
+    ok: true,
+    profile: {
+      uuid: acc.uuid,
+      uuidNoDash: acc.uuidNoDash,
+      ...serializeVoxelHavenAccount(acc),
+    },
+  });
+});
+
 app.get('/api/shop/catalog', (req: Request, res: Response) => {
   res.json(getCosmeticsCatalog(getBaseUrl(req), TEXTURES_DIR));
 });
@@ -1089,44 +1288,66 @@ app.patch('/api/accounts/:uuid', requireAdmin, (req: Request, res: Response) => 
   res.json({ ok: true, uuid: acc.uuid, title: acc.title, starCoins: acc.starCoins });
 });
 
-app.post('/api/accounts/:uuid/skin', upload.single('file'), (req: Request, res: Response) => {
-  const store = getStore();
-  const target = String(req.params.uuid).replaceAll('-', '').toLowerCase();
-  const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === target);
-  if (!acc) {
-    res.status(404).json({ error: '未找到该账号' });
-    return;
-  }
-  if (!req.file) {
-    res.status(400).json({ error: '请上传 PNG 皮肤文件' });
-    return;
-  }
-  const hash = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
-  fs.writeFileSync(path.join(TEXTURES_DIR, `${hash}.png`), req.file.buffer);
-  acc.skinHash = hash;
-  acc.skinModel = req.body?.model === 'slim' ? 'slim' : 'default';
-  saveStore(store);
-  res.json({ ok: true, skinUrl: `/textures/${hash}.png`, model: acc.skinModel });
-});
+app.post(
+  '/api/accounts/:uuid/skin',
+  requireAdminOrTargetAccount,
+  singleSkinUpload,
+  (req: Request, res: Response) => {
+    const store = getStore();
+    const target = String(req.params.uuid).replaceAll('-', '').toLowerCase();
+    const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === target);
+    if (!acc) {
+      res.status(404).json({ error: '未找到该账号' });
+      return;
+    }
+    if (!req.file) {
+      res.status(400).json({ error: '请上传 PNG 皮肤文件' });
+      return;
+    }
+    const check = validatePngTexture(req.file.buffer, 'skin');
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    const hash = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
+    fs.writeFileSync(path.join(TEXTURES_DIR, `${hash}.png`), req.file.buffer);
+    acc.skinHash = hash;
+    acc.skinModel = normalizeSkinModel(req.body?.model);
+    bumpAccountVersion(acc);
+    saveStore(store);
+    res.json({ ok: true, skinUrl: `/textures/${hash}.png`, model: acc.skinModel, skinModel: acc.skinModel });
+  },
+);
 
-app.post('/api/accounts/:uuid/cape', upload.single('file'), (req: Request, res: Response) => {
-  const store = getStore();
-  const target = String(req.params.uuid).replaceAll('-', '').toLowerCase();
-  const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === target);
-  if (!acc) {
-    res.status(404).json({ error: '未找到该账号' });
-    return;
-  }
-  if (!req.file) {
-    res.status(400).json({ error: '请上传 PNG 披风文件' });
-    return;
-  }
-  const hash = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
-  fs.writeFileSync(path.join(TEXTURES_DIR, `${hash}.png`), req.file.buffer);
-  acc.capeHash = hash;
-  saveStore(store);
-  res.json({ ok: true, capeUrl: `/textures/${hash}.png` });
-});
+app.post(
+  '/api/accounts/:uuid/cape',
+  requireAdminOrTargetAccount,
+  singleSkinUpload,
+  (req: Request, res: Response) => {
+    const store = getStore();
+    const target = String(req.params.uuid).replaceAll('-', '').toLowerCase();
+    const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === target);
+    if (!acc) {
+      res.status(404).json({ error: '未找到该账号' });
+      return;
+    }
+    if (!req.file) {
+      res.status(400).json({ error: '请上传 PNG 披风文件' });
+      return;
+    }
+    const check = validatePngTexture(req.file.buffer, 'cape');
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    const hash = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
+    fs.writeFileSync(path.join(TEXTURES_DIR, `${hash}.png`), req.file.buffer);
+    acc.capeHash = hash;
+    bumpAccountVersion(acc);
+    saveStore(store);
+    res.json({ ok: true, capeUrl: `/textures/${hash}.png` });
+  },
+);
 
 // --- Distribution Manifest Center ---
 function isModCompatibleWithLoader(modLoader: string | undefined, loader: LoaderType): boolean {
@@ -1248,13 +1469,153 @@ app.get('/api/distribution/manifest/:loader', async (req: Request, res: Response
     }
   }
 
+  const extras = getAvailableClientExtras(store).map((item) => serializePublicExtra(item, baseUrl));
+
   res.json({
     ...manifest,
     serverLiveOnline,
     yggdrasilUrl: `${baseUrl}/api/yggdrasil`,
     serverName: store.serverName,
     mods: publicMods,
+    extras,
   });
+});
+
+// --- Client Resourcepacks & Preset Configs Distribution APIs ---
+app.get('/api/distribution/extras', (req: Request, res: Response) => {
+  const store = getStore();
+  const baseUrl = getBaseUrl(req);
+  const extras = getAvailableClientExtras(store).map((item) => serializePublicExtra(item, baseUrl));
+  res.json({ extras });
+});
+
+app.post(
+  '/api/distribution/extras/upload',
+  requireAdmin,
+  singleExtraUpload,
+  (req: Request, res: Response) => {
+    if (!req.file) {
+      res.status(400).json({ error: '请选择要上传的资源包 (.zip) 或预设配置文件' });
+      return;
+    }
+    const targetDirRaw = String(req.body?.targetDir || 'resourcepacks').trim();
+    const originalName = String(req.file.originalname || '').trim();
+    const check = validateClientExtraUpload(originalName, targetDirRaw, req.file.buffer);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+
+    const store = getStore();
+    if (!Array.isArray(store.clientExtras)) store.clientExtras = [];
+
+    fs.mkdirSync(EXTRAS_UPLOAD_DIR, { recursive: true });
+    const id = crypto.randomUUID().replaceAll('-', '').slice(0, 12);
+    const safeDiskFileName = check.fileName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'extra.bin';
+    const destPath = path.join(EXTRAS_UPLOAD_DIR, `${id}-${safeDiskFileName}`);
+    if (!isPathInsideDir(destPath, EXTRAS_UPLOAD_DIR)) {
+      res.status(400).json({ error: '非法存储路径' });
+      return;
+    }
+    fs.writeFileSync(destPath, req.file.buffer);
+
+    const sha256 = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
+    const existingIdx = store.clientExtras.findIndex(
+      (item) => item.targetDir === check.targetDir && item.fileName === check.fileName,
+    );
+    const existing = existingIdx >= 0 ? store.clientExtras[existingIdx] : undefined;
+
+    const defaultOverwrite = check.targetDir === 'resourcepacks';
+    const record: ClientExtraFile = {
+      id,
+      name: String(req.body?.name || existing?.name || check.fileName).trim().slice(0, 80) || check.fileName,
+      fileName: check.fileName,
+      targetDir: check.targetDir,
+      sourcePath: destPath,
+      size: req.file.buffer.byteLength,
+      sha256,
+      required: parseBoolField(req.body?.required, existing?.required ?? false),
+      enabled: parseBoolField(req.body?.enabled, existing?.enabled ?? true),
+      overwriteExisting: parseBoolField(req.body?.overwriteExisting, defaultOverwrite),
+      description:
+        String(req.body?.description ?? existing?.description ?? '').trim().slice(0, 200) ||
+        (check.targetDir === 'resourcepacks' ? '客户端资源包' : '客户端预设配置文件'),
+      uploadedAt: new Date().toISOString(),
+    };
+
+    if (existing && existingIdx >= 0) {
+      if (
+        existing.sourcePath !== destPath &&
+        isPathInsideDir(existing.sourcePath, EXTRAS_UPLOAD_DIR) &&
+        fs.existsSync(existing.sourcePath)
+      ) {
+        fs.unlinkSync(existing.sourcePath);
+      }
+      store.clientExtras[existingIdx] = record;
+    } else {
+      store.clientExtras.push(record);
+    }
+
+    saveStore(store);
+    res.status(201).json({ ok: true, extra: serializePublicExtra(record, getBaseUrl(req)) });
+  },
+);
+
+app.post('/api/distribution/extras/toggle', requireAdmin, (req: Request, res: Response) => {
+  const { id, enabled, required } = req.body ?? {};
+  const store = getStore();
+  if (!Array.isArray(store.clientExtras)) store.clientExtras = [];
+  const entry = store.clientExtras.find((item) => item.id === String(id || ''));
+  if (!entry) {
+    res.status(404).json({ error: '未找到指定的附加分发文件' });
+    return;
+  }
+  if (typeof enabled !== 'boolean' && typeof required !== 'boolean') {
+    res.status(400).json({ error: '请提供 boolean 类型的 enabled 或 required 字段' });
+    return;
+  }
+  if (typeof enabled === 'boolean') entry.enabled = enabled;
+  if (typeof required === 'boolean') entry.required = required;
+  saveStore(store);
+  res.json({ ok: true, extra: serializePublicExtra(entry, getBaseUrl(req)) });
+});
+
+app.delete('/api/distribution/extras/:id', requireAdmin, (req: Request, res: Response) => {
+  const id = String(req.params.id || '');
+  const store = getStore();
+  if (!Array.isArray(store.clientExtras)) store.clientExtras = [];
+  const idx = store.clientExtras.findIndex((item) => item.id === id);
+  if (idx < 0) {
+    res.status(404).json({ error: '未找到指定的附加分发文件' });
+    return;
+  }
+  const [removed] = store.clientExtras.splice(idx, 1);
+  if (
+    isPathInsideDir(removed.sourcePath, EXTRAS_UPLOAD_DIR) &&
+    fs.existsSync(removed.sourcePath)
+  ) {
+    fs.unlinkSync(removed.sourcePath);
+  }
+  saveStore(store);
+  res.json({ ok: true, deleted: removed.id, fileName: removed.fileName });
+});
+
+app.get('/api/distribution/extras/files/:id', (req: Request, res: Response) => {
+  const id = String(req.params.id || '');
+  const store = getStore();
+  const list = Array.isArray(store.clientExtras) ? store.clientExtras : [];
+  const entry = list.find((item) => item.id === id);
+  if (!entry || !isPathInsideDir(entry.sourcePath, EXTRAS_UPLOAD_DIR) || !fs.existsSync(entry.sourcePath)) {
+    res.status(404).json({ error: '文件不存在' });
+    return;
+  }
+  const realBase = fs.realpathSync(EXTRAS_UPLOAD_DIR);
+  const realTarget = fs.realpathSync(entry.sourcePath);
+  if (!isPathInsideDir(realTarget, realBase)) {
+    res.status(403).json({ error: '非法文件路径' });
+    return;
+  }
+  res.download(realTarget, entry.fileName, { dotfiles: 'allow' });
 });
 
 app.get('/api/distribution/server-mods/:filename', async (req: Request, res: Response) => {

@@ -95,6 +95,7 @@ export function serializeVoxelHavenAccount(acc: AccountRecord) {
     equippedTrailId: acc.equippedTrailId || null,
     version: acc.version || 1,
     skinUrl: acc.skinHash ? `/textures/${acc.skinHash}.png` : null,
+    skinModel: acc.skinModel || 'default',
     capeUrl: acc.capeHash ? `/textures/${acc.capeHash}.png` : null,
   };
 }

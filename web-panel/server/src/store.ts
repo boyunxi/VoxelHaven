@@ -11,6 +11,7 @@ export const DATA_DIR = path.join(SERVER_ROOT, 'data');
 export const KEYS_DIR = path.join(DATA_DIR, 'keys');
 export const TEXTURES_DIR = path.join(DATA_DIR, 'uploads', 'textures');
 export const MODS_UPLOAD_DIR = path.join(DATA_DIR, 'uploads', 'mods');
+export const EXTRAS_UPLOAD_DIR = path.join(DATA_DIR, 'uploads', 'extras');
 export const STORE_FILE = path.join(DATA_DIR, 'store.json');
 
 export type LoaderType = 'hybrid' | 'fabric' | 'neoforge';
@@ -201,6 +202,21 @@ export interface LoaderManifest {
   mods: ModManifestItem[];
 }
 
+export interface ClientExtraFile {
+  id: string;
+  name: string;
+  fileName: string;
+  targetDir: 'resourcepacks' | 'config';
+  sourcePath: string;
+  size: number;
+  sha256: string;
+  required: boolean;
+  enabled: boolean;
+  overwriteExisting: boolean;
+  description: string;
+  uploadedAt: string;
+}
+
 export interface StoreState {
   bridgeUrl: string;
   bridgeToken: string;
@@ -212,6 +228,7 @@ export interface StoreState {
   modulePolicy: Record<string, { name: string; description: string; enabled: boolean }>;
   personalization?: ServerPersonalizationConfig;
   personalizationPendingSync?: boolean;
+  clientExtras?: ClientExtraFile[];
   manifests: Record<LoaderType, LoaderManifest>;
 }
 
@@ -236,6 +253,7 @@ export function ensureDirs(): void {
   fs.mkdirSync(KEYS_DIR, { recursive: true });
   fs.mkdirSync(TEXTURES_DIR, { recursive: true });
   fs.mkdirSync(MODS_UPLOAD_DIR, { recursive: true });
+  fs.mkdirSync(EXTRAS_UPLOAD_DIR, { recursive: true });
 }
 
 export function ensureRsaKeys(): { publicKey: string; privateKey: string } {
@@ -506,6 +524,7 @@ function createInitialStore(): StoreState {
     ],
     tokens: [],
     personalization: defaultPersonalization(),
+    clientExtras: [],
     modulePolicy: {
       vein_miner: {
         name: '连锁采集 / 快速砍树',
@@ -590,6 +609,10 @@ export function getStore(): StoreState {
         parsed.personalization.excludedClientMods = [];
         dirty = true;
       }
+    }
+    if (!Array.isArray(parsed.clientExtras)) {
+      parsed.clientExtras = [];
+      dirty = true;
     }
     for (const acc of parsed.accounts) {
       if (normalizeAccountDefaults(acc)) {
