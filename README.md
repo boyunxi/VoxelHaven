@@ -37,12 +37,12 @@ VoxelHaven/
    - **自定义主菜单 (`VoxelTitleScreen`)**、**增强 HUD (`H`)**、**个性工坊 (`K`)**。
    - **原创 Vanilla+ 内容**：传送界碑、星晶矿石、回城罗盘、星晶碎片、星辉镐与星币/称号/家园指令 (`/vh`)。
    - **可插拔模组套件**：连锁采集 (`vein_miner`)、死亡墓碑 (`death_grave`)、一键整理/随身工作台 (`quick_tools`)、像素血条/耐久警示 (`pixel_ambience`)。
-4. **Web 管理后台 + Yggdrasil 外置登录/皮肤站 + 服务端模组实时分发中心**
+4. **Web 管理后台 + Yggdrasil 外置登录/皮肤站 + 服务端模组与资源包分发中心**
    - 实时 TPS/MSPT/内存监控、WebSocket 控制台、玩家/界碑管理、模组策略热切换，以及 **「服务端个性化」热配置页签**（进服大标题、Tab 页眉页脚、聊天格式、签到奖励与改名费用免重启推送全服）。
-   - 完整实现 Authlib-Injector / Yggdrasil 协议（自动生成 4096 位 RSA 密钥对签名皮肤与披风，支持中文昵称登录）。
-   - 支持 **Hybrid / NeoForge / Fabric** 三套带 **SHA-256 校验**的分发清单，提供 `.jar` 上传零依赖自动识别，并**自动扫描合并在线 MC 服务端 `mods/` 目录为必装客户端模组**（安全代理下载，不暴露 `bridgeToken`）。
+   - 完整实现 Authlib-Injector / Yggdrasil 协议（自动生成 4096 位 RSA 密钥对签名皮肤与披风，支持中文昵称登录）；皮肤/披风上传严格校验管理员或本人 Token 及 PNG 魔数/尺寸（`64×64` / `64×32` / `128×128` 皮肤、`64×32` / `128×64` 披风），后台 `SkinPreview` 支持正/背面全身像素预览与披风叠加。
+   - 支持 **Hybrid / NeoForge / Fabric** 三套带 **SHA-256 校验**的分发清单，提供 `.jar` 上传零依赖自动识别，并**自动扫描合并在线 MC 服务端 `mods/` 目录为必装客户端模组**（安全代理下载，不暴露 `bridgeToken`）；同时支持**客户端资源包（`resourcepacks/`）与预设配置（`config/`）分发**。
 5. **Tauri v2 + Rust 专属跨加载器启动器**
-   - 默认启用 **Hybrid 1.21.1（NeoForge + Fabric 混装）** 与 **自动直连进服 (`autoConnect`)**，内置中文昵称注册登录、**星币装扮商城抽屉**、**Java 21 智能探测**、**Authlib-Injector 多镜像自动缓存与 SHA-256 校验**、**MC 1.21.1 + NeoForge 21.1.269 / Fabric 0.20.1 运行时自动拉取**、**真实 `-p` / `-cp` JVM 参数构建器**、SHA-256 增量模组同步与无头 CLI `vh-launcher-cli`。
+   - 默认启用 **Hybrid 1.21.1（NeoForge + Fabric 混装）** 与 **自动直连进服 (`autoConnect`)**，内置中文昵称注册登录、**玩家衣橱抽屉（上传自定义 PNG 皮肤、Classic/Slim 模型切换、正/背面全身与披风预览）**、**星币装扮商城抽屉**、**Java 21 智能探测与便携版 Eclipse Temurin 21 一键自动安装**（缓存至 `~/.voxelhaven/runtime/java/`，未安装且未指定自定义路径时一键进服自动拉取）、**Minecraft SLP 实时测速与多服切换收藏卡片**、**Authlib-Injector 多镜像自动缓存与 SHA-256 校验**、**MC 1.21.1 + NeoForge 21.1.269 / Fabric 0.20.1 运行时自动拉取**、**真实 `-p` / `-cp` JVM 参数构建器**、SHA-256 增量模组与资源包/预设同步与无头 CLI `vh-launcher-cli`。
    - Tauri v2 桌面端已支持全异步命令、**真·一键进游戏 / 停止进程生命周期管理**、实时下载进度条以及可筛选/搜索/复制的 **实时游戏日志控制台 (`LogConsole`)**。
    - Arch/CachyOS Linux 打包原生桌面窗口前需安装：`sudo pacman -S webkit2gtk-4.1`。
 
@@ -81,6 +81,8 @@ node scripts/verify-live-bridge.mjs --expected-loader NeoForge --expect-hybrid
 - 原生 Rust CLI 示例：
   ```bash
   launcher/src-tauri/target/debug/vh-launcher-cli java
+  launcher/src-tauri/target/debug/vh-launcher-cli install-java
+  launcher/src-tauri/target/debug/vh-launcher-cli ping --server 127.0.0.1:25565
   launcher/src-tauri/target/debug/vh-launcher-cli status --loader hybrid
   launcher/src-tauri/target/debug/vh-launcher-cli prepare --loader hybrid --with-authlib
   launcher/src-tauri/target/debug/vh-launcher-cli sync --loader hybrid --instance-dir /tmp/vh-hybrid

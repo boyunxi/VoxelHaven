@@ -3,23 +3,28 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cpu,
+  Download,
   Play,
   RefreshCw,
   Shield,
+  Shirt,
   Sparkles,
   Square,
-  User,
   UserPlus,
   Wrench,
 } from 'lucide-react';
 import LogConsole from './components/LogConsole';
+import ServerStatusCard from './components/ServerStatusCard';
 import ShopDrawer from './components/ShopDrawer';
+import SkinCanvas from './components/SkinCanvas';
+import WardrobeDrawer from './components/WardrobeDrawer';
 import {
   detectJavaRuntimes,
   fetchManifest,
   getGameLogs,
   getGameStatus,
   getLauncherState,
+  installJava21,
   isTauriRuntime,
   loginAccount,
   onBootstrapProgress,
@@ -40,6 +45,7 @@ import {
   type JavaDetectionReport,
   type LoaderKind,
   type RuntimeSummary,
+  type SavedServer,
 } from './tauriApi';
 
 const THEMES = [
@@ -57,6 +63,7 @@ export default function App() {
   const [theme, setTheme] = useState('CLASSIC_OAK');
   const [memoryMb, setMemoryMb] = useState(4096);
   const [serverAddress, setServerAddress] = useState('');
+  const [savedServers, setSavedServers] = useState<SavedServer[]>([]);
   const [autoConnect, setAutoConnect] = useState(true);
   const [javaPath, setJavaPath] = useState('');
   const [javaReport, setJavaReport] = useState<JavaDetectionReport | null>(null);
@@ -66,13 +73,14 @@ export default function App() {
   const [password, setPassword] = useState('');
   const [profile, setProfile] = useState<AuthProfile | null>(null);
   const [shopOpen, setShopOpen] = useState(false);
+  const [wardrobeOpen, setWardrobeOpen] = useState(false);
   const [nickDraft, setNickDraft] = useState('');
   const [manifest, setManifest] = useState<DistributionManifest | null>(null);
   const [runtimeSummary, setRuntimeSummary] = useState<RuntimeSummary | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [progress, setProgress] = useState<BootstrapProgress | null>(null);
   const [launchCmd, setLaunchCmd] = useState<string | null>(null);
-  const [busy, setBusy] = useState<'idle' | 'prepare' | 'launch' | 'stop'>('idle');
+  const [busy, setBusy] = useState<'idle' | 'prepare' | 'launch' | 'stop' | 'java-install'>('idle');
   const [logs, setLogs] = useState<GameLogEvent[]>([]);
   const [gameState, setGameState] = useState<GameStateEvent>({
     running: false,
@@ -95,6 +103,7 @@ export default function App() {
       setTheme(s.theme);
       setMemoryMb(s.memoryMb);
       setServerAddress(s.serverAddress);
+      setSavedServers(Array.isArray(s.savedServers) ? s.savedServers : []);
       setAutoConnect(s.autoConnect !== false);
       setJavaPath(s.javaPath || '');
       setProfile(s.profile);
@@ -143,13 +152,20 @@ export default function App() {
       .catch(() => setManifest(null));
   }, [loader, panelUrl]);
 
-  const persistCurrentSettings = async (overrideJavaPath?: string) => {
-    const jp = overrideJavaPath !== undefined ? overrideJavaPath : javaPath;
+  const persistCurrentSettings = async (override?: {
+    javaPath?: string;
+    serverAddress?: string;
+    savedServers?: SavedServer[];
+  }) => {
+    const jp = override?.javaPath !== undefined ? override.javaPath : javaPath;
+    const addr = override?.serverAddress !== undefined ? override.serverAddress : serverAddress;
+    const srvs = override?.savedServers !== undefined ? override.savedServers : savedServers;
     const saved = await saveLauncherState({
       panelUrl,
       loader,
       memoryMb,
-      serverAddress,
+      serverAddress: addr,
+      savedServers: srvs,
       theme,
       javaPath: jp.trim() ? jp.trim() : null,
       autoConnect,
@@ -160,15 +176,67 @@ export default function App() {
         setNickDraft(saved.profile.displayName || saved.profile.username);
       }
     }
+    if (Array.isArray(saved?.savedServers)) {
+      setSavedServers(saved.savedServers);
+    }
   };
 
   const handleRescanJava = async (overridePath?: string) => {
     try {
-      await persistCurrentSettings(overridePath);
+      await persistCurrentSettings(overridePath !== undefined ? { javaPath: overridePath } : undefined);
       const report = await detectJavaRuntimes();
       setJavaReport(report);
     } catch (e: unknown) {
       setStatusMsg(`Java 探测失败: ${String(e)}`);
+    }
+  };
+
+  const handleInstallJava21 = async () => {
+    try {
+      setBusy('java-install');
+      setStatusMsg('正在从 Eclipse Adoptium 下载便携版 Java 21 (JRE)...');
+      const res = await installJava21();
+      setJavaPath('');
+      await persistCurrentSettings({ javaPath: '' });
+      const report = await detectJavaRuntimes();
+      setJavaReport(report);
+      setStatusMsg(
+        res.alreadyInstalled
+          ? `已检测到便携版 Java 21 (${res.version})，无需重复下载`
+          : `便携版 Java 21 安装完成！(${res.version} → ${res.installDir})`,
+      );
+    } catch (e: unknown) {
+      setStatusMsg(`便携版 Java 21 安装失败: ${String(e)}`);
+    } finally {
+      setBusy('idle');
+    }
+  };
+
+  const handleSelectServerAddress = async (addr: string) => {
+    setServerAddress(addr);
+    try {
+      await persistCurrentSettings({ serverAddress: addr });
+    } catch {
+      // ignore preview mode errors
+    }
+  };
+
+  const handleUpdateSavedServers = async (next: SavedServer[]) => {
+    setSavedServers(next);
+    try {
+      await persistCurrentSettings({ savedServers: next });
+    } catch {
+      // ignore preview mode errors
+    }
+  };
+
+  const handleAddAndSelectServer = async (next: SavedServer[], addr: string) => {
+    setSavedServers(next);
+    setServerAddress(addr);
+    try {
+      await persistCurrentSettings({ savedServers: next, serverAddress: addr });
+    } catch {
+      // ignore preview mode errors
     }
   };
 
@@ -266,6 +334,8 @@ export default function App() {
       : '#fbbf24';
   const serverLiveModsCount =
     manifest?.mods?.filter((m) => m.source === 'server-live').length ?? 0;
+  const extrasCount =
+    manifest?.extras?.filter((e) => e.enabled || e.required).length ?? 0;
 
   return (
     <div className="min-h-screen flex items-center justify-center p-4">
@@ -348,6 +418,20 @@ export default function App() {
                     : ''}
                 </span>
               )}
+              {(!recJava || recJava.majorVersion !== 21) && (
+                <button
+                  onClick={handleInstallJava21}
+                  disabled={!inTauri || busy !== 'idle'}
+                  className="pixel-btn-accent px-2 py-0.5 text-[11px] flex items-center gap-1 disabled:opacity-55"
+                >
+                  {busy === 'java-install' ? (
+                    <RefreshCw className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Download className="w-3 h-3" />
+                  )}
+                  {busy === 'java-install' ? '安装中...' : '一键安装便携 Java 21'}
+                </button>
+              )}
               <button
                 onClick={() => handleRescanJava()}
                 className="pixel-btn px-2 py-0.5 text-[11px] flex items-center gap-1"
@@ -393,17 +477,33 @@ export default function App() {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
           {/* Account Card: Login / Register (Chinese Name) / StarCoin Shop */}
           <div className="pixel-well p-3.5 space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <div className="text-xs font-semibold flex items-center gap-1.5" style={{ color: 'var(--muted)' }}>
-                <User className="w-3.5 h-3.5" /> 玩家账号与中文昵称
+                <SkinCanvas
+                  skinUrl={profile?.skinUrl}
+                  panelUrl={panelUrl}
+                  skinModel={profile?.skinModel}
+                  mode="head"
+                  className="w-5 h-5 border border-black shrink-0"
+                  title={profile?.displayName || profile?.username || '头像'}
+                />
+                <span>玩家账号与中文昵称</span>
               </div>
               {profile?.mode === 'yggdrasil' && (
-                <button
-                  onClick={() => setShopOpen(true)}
-                  className="pixel-btn-accent px-2 py-0.5 text-[10.5px] flex items-center gap-1"
-                >
-                  <Sparkles className="w-3 h-3" /> 商城 · {profile.starCoins} 币
-                </button>
+                <div className="flex items-center gap-1">
+                  <button
+                    onClick={() => setWardrobeOpen(true)}
+                    className="pixel-btn px-2 py-0.5 text-[10.5px] flex items-center gap-1"
+                  >
+                    <Shirt className="w-3 h-3" /> 衣橱
+                  </button>
+                  <button
+                    onClick={() => setShopOpen(true)}
+                    className="pixel-btn-accent px-2 py-0.5 text-[10.5px] flex items-center gap-1"
+                  >
+                    <Sparkles className="w-3 h-3" /> 商城 · {profile.starCoins} 币
+                  </button>
+                </div>
               )}
             </div>
 
@@ -551,9 +651,18 @@ export default function App() {
                 自动直连
               </label>
             </div>
+            <ServerStatusCard
+              activeAddress={serverAddress}
+              defaultAddress={manifest?.defaultServerAddress || ''}
+              savedServers={savedServers}
+              onSelectAddress={handleSelectServerAddress}
+              onUpdateSavedServers={handleUpdateSavedServers}
+              onAddAndSelectServer={handleAddAndSelectServer}
+            />
             <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
               必装/分发模组: {manifest?.mods?.length ?? 0} 个
               {serverLiveModsCount > 0 ? `（含服务端实时拉取 ${serverLiveModsCount} 个）` : ''}
+              {extrasCount > 0 ? ` · 资源包/预设 ${extrasCount} 项` : ''}
             </div>
             {manifest?.mods && manifest.mods.length > 0 && (
               <div className="flex flex-wrap gap-1">
@@ -677,6 +786,22 @@ export default function App() {
             setNickDraft(next.displayName || next.username);
           }}
           onClose={() => setShopOpen(false)}
+        />
+      )}
+
+      {wardrobeOpen && profile && (
+        <WardrobeDrawer
+          profile={profile}
+          panelUrl={panelUrl}
+          onProfileUpdate={(next) => {
+            setProfile(next);
+            setNickDraft(next.displayName || next.username);
+          }}
+          onOpenShop={() => {
+            setWardrobeOpen(false);
+            setShopOpen(true);
+          }}
+          onClose={() => setWardrobeOpen(false)}
         />
       )}
     </div>

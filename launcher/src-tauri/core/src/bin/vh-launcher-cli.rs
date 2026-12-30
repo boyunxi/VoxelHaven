@@ -1,11 +1,13 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use voxelhaven_launcher_core::java_detect::{detect_java_runtimes, resolve_java_executable};
+use voxelhaven_launcher_core::java_install::install_portable_java21;
 use voxelhaven_launcher_core::jvm_builder::{build_launch_command, spawn_game_piped, LaunchSpec};
 use voxelhaven_launcher_core::manifest_sync::{fetch_manifest, sync_instance};
 use voxelhaven_launcher_core::runtime::{
     load_prepared_runtime_if_ready, prepare_runtime, BootstrapProgress, RuntimePrepareOptions,
 };
+use voxelhaven_launcher_core::server_ping::ping_minecraft_server;
 use voxelhaven_launcher_core::state::{default_instance_dir, default_runtime_dir, load_state};
 use voxelhaven_launcher_core::yggdrasil::{create_offline_profile, login_yggdrasil, AuthProfile};
 
@@ -93,6 +95,17 @@ fn main() {
             "java" => {
                 let report = detect_java_runtimes(custom_java.as_deref());
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            }
+            "install-java" => {
+                let cb = |p: BootstrapProgress| print_progress(p);
+                let result = install_portable_java21(&runtime_dir, Some(&cb))?;
+                println!("{}", serde_json::to_string_pretty(&result).unwrap());
+            }
+            "ping" => {
+                let server = get_arg(&args, "--server")
+                    .ok_or_else(|| "用法: vh-launcher-cli ping --server <host[:port]>".to_string())?;
+                let result = ping_minecraft_server(&server, 3000);
+                println!("{}", serde_json::to_string_pretty(&result).unwrap());
             }
             "prepare" => {
                 let skip_assets = has_flag(&args, "--skip-assets");
@@ -237,7 +250,7 @@ fn main() {
             }
             _ => {
                 return Err(
-                    "用法: vh-launcher-cli <status|java|prepare|login|sync|launch> [--panel URL] [--loader hybrid|neoforge|fabric] [--instance-dir DIR] [--runtime-dir DIR] [--java PATH] [--skip-assets] [--with-authlib] [--exec]".to_string(),
+                    "用法: vh-launcher-cli <status|java|install-java|ping|prepare|login|sync|launch> [--panel URL] [--loader hybrid|neoforge|fabric] [--instance-dir DIR] [--runtime-dir DIR] [--java PATH] [--server ADDR] [--skip-assets] [--with-authlib] [--exec]".to_string(),
                 );
             }
         }

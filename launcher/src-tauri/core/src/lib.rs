@@ -1,8 +1,10 @@
 pub mod authlib;
 pub mod java_detect;
+pub mod java_install;
 pub mod jvm_builder;
 pub mod manifest_sync;
 pub mod runtime;
+pub mod server_ping;
 pub mod state;
 pub mod yggdrasil;
 
@@ -552,5 +554,498 @@ mod tests {
         assert_eq!(state.profile.mode, "offline");
         assert_eq!(state.profile.access_token, "0");
         assert_eq!(state.profile.yggdrasil_url, None);
+    }
+
+    #[test]
+    fn java_install_target_mapping() {
+        use super::java_install::map_target_to_adoptium;
+        assert_eq!(map_target_to_adoptium("linux", "x86_64").unwrap(), ("linux", "x64"));
+        assert_eq!(map_target_to_adoptium("linux", "aarch64").unwrap(), ("linux", "aarch64"));
+        assert_eq!(map_target_to_adoptium("macos", "x86_64").unwrap(), ("mac", "x64"));
+        assert_eq!(map_target_to_adoptium("macos", "aarch64").unwrap(), ("mac", "aarch64"));
+        assert_eq!(map_target_to_adoptium("windows", "x86_64").unwrap(), ("windows", "x64"));
+        assert_eq!(map_target_to_adoptium("windows", "aarch64").unwrap(), ("windows", "aarch64"));
+        assert!(map_target_to_adoptium("freebsd", "x86_64").is_err());
+        assert!(map_target_to_adoptium("linux", "riscv64").is_err());
+    }
+
+    #[test]
+    fn server_ping_varint_address_and_motd_helpers() {
+        use super::server_ping::{
+            encode_varint, extract_motd_text, parse_server_address, read_varint,
+            strip_section_codes,
+        };
+        use std::io::Cursor;
+
+        for val in [0, 1, 127, 128, 255, 767, 25565, 2097151, -1] {
+            let mut buf = Vec::new();
+            encode_varint(val, &mut buf);
+            let mut cur = Cursor::new(buf);
+            assert_eq!(read_varint(&mut cur).unwrap(), val);
+        }
+
+        assert_eq!(
+            parse_server_address("play.voxelhaven.gg").unwrap(),
+            ("play.voxelhaven.gg".to_string(), 25565)
+        );
+        assert_eq!(
+            parse_server_address("127.0.0.1:25577").unwrap(),
+            ("127.0.0.1".to_string(), 25577)
+        );
+        assert_eq!(
+            parse_server_address("[::1]:25588").unwrap(),
+            ("::1".to_string(), 25588)
+        );
+        assert_eq!(
+            parse_server_address("[2001:db8::1]").unwrap(),
+            ("2001:db8::1".to_string(), 25565)
+        );
+        assert!(parse_server_address("").is_err());
+        assert!(parse_server_address("host:0").is_err());
+        assert!(parse_server_address("host:99999").is_err());
+        assert!(parse_server_address("host name:25565").is_err());
+
+        assert_eq!(strip_section_codes("§a§lVoxel§r§bHaven"), "VoxelHaven");
+        let motd_obj = serde_json::json!({
+            "text": "§6Welcome ",
+            "extra": [
+                { "text": "to ", "color": "white" },
+                { "text": "§bVoxelHaven", "extra": [" §71.21.1"] }
+            ]
+        });
+        assert_eq!(extract_motd_text(&motd_obj), "Welcome to VoxelHaven 1.21.1");
+        assert_eq!(
+            extract_motd_text(&serde_json::json!("§ePlain MOTD")),
+            "Plain MOTD"
+        );
+    }
+
+    #[test]
+    fn server_ping_mock_tcp_roundtrip() {
+        use super::server_ping::{encode_varint, ping_minecraft_server, read_varint};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            // Handshake packet
+            let hs_len = read_varint(&mut sock).unwrap() as usize;
+            let mut hs_buf = vec![0u8; hs_len];
+            sock.read_exact(&mut hs_buf).unwrap();
+            // Status request packet
+            let req_len = read_varint(&mut sock).unwrap() as usize;
+            let mut req_buf = vec![0u8; req_len];
+            sock.read_exact(&mut req_buf).unwrap();
+
+            // Send status response
+            let status_json = serde_json::json!({
+                "version": { "name": "NeoForge 1.21.1", "protocol": 767 },
+                "players": {
+                    "max": 50,
+                    "online": 3,
+                    "sample": [{ "name": "§aSteve", "id": "0" }, { "name": "Alex", "id": "1" }]
+                },
+                "description": {
+                    "text": "§bVoxelHaven ",
+                    "extra": [{ "text": "Test Server" }]
+                },
+                "favicon": "data:image/png;base64,AAAA"
+            })
+            .to_string();
+            let mut payload = Vec::new();
+            encode_varint(0x00, &mut payload);
+            encode_varint(status_json.len() as i32, &mut payload);
+            payload.extend_from_slice(status_json.as_bytes());
+            let mut frame = Vec::new();
+            encode_varint(payload.len() as i32, &mut frame);
+            frame.extend_from_slice(&payload);
+            sock.write_all(&frame).unwrap();
+            sock.flush().unwrap();
+
+            // Read Ping packet & echo Pong
+            let ping_len = read_varint(&mut sock).unwrap() as usize;
+            let mut ping_buf = vec![0u8; ping_len];
+            sock.read_exact(&mut ping_buf).unwrap();
+            let mut pong_frame = Vec::new();
+            encode_varint(ping_buf.len() as i32, &mut pong_frame);
+            pong_frame.extend_from_slice(&ping_buf);
+            sock.write_all(&pong_frame).unwrap();
+            sock.flush().unwrap();
+        });
+
+        let res = ping_minecraft_server(&addr.to_string(), 3000);
+        handle.join().unwrap();
+
+        assert!(res.online, "expected online, got error: {:?}", res.error);
+        assert!(res.latency_ms.is_some());
+        assert_eq!(res.motd, "VoxelHaven Test Server");
+        assert_eq!(res.version_name.as_deref(), Some("NeoForge 1.21.1"));
+        assert_eq!(res.protocol, Some(767));
+        assert_eq!(res.players_online, Some(3));
+        assert_eq!(res.players_max, Some(50));
+        assert_eq!(res.sample_players, vec!["Steve".to_string(), "Alex".to_string()]);
+        assert_eq!(res.favicon.as_deref(), Some("data:image/png;base64,AAAA"));
+        assert!(res.error.is_none());
+    }
+
+    #[test]
+    fn yggdrasil_base64_and_skin_png_validation() {
+        use super::yggdrasil::{base64_decode, base64_encode, validate_skin_png_bytes};
+
+        // RFC 4648 standard vectors
+        let vectors = [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ];
+        for (plain, encoded) in vectors {
+            assert_eq!(base64_encode(plain.as_bytes()), encoded);
+            assert_eq!(base64_decode(encoded).unwrap(), plain.as_bytes());
+        }
+        let binary: Vec<u8> = (0u8..=255).collect();
+        let enc = base64_encode(&binary);
+        assert_eq!(base64_decode(&enc).unwrap(), binary);
+        assert!(base64_decode("abc").is_err());
+        assert!(base64_decode("a=b=").is_err());
+
+        let make_png = |w: u32, h: u32| -> Vec<u8> {
+            let mut b = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+            b.extend_from_slice(&13u32.to_be_bytes());
+            b.extend_from_slice(b"IHDR");
+            b.extend_from_slice(&w.to_be_bytes());
+            b.extend_from_slice(&h.to_be_bytes());
+            b.extend_from_slice(&[8, 6, 0, 0, 0]);
+            b
+        };
+        assert_eq!(validate_skin_png_bytes(&make_png(64, 64)).unwrap(), (64, 64));
+        assert_eq!(validate_skin_png_bytes(&make_png(64, 32)).unwrap(), (64, 32));
+        assert_eq!(validate_skin_png_bytes(&make_png(128, 128)).unwrap(), (128, 128));
+        assert!(validate_skin_png_bytes(&make_png(32, 32)).is_err());
+        assert!(validate_skin_png_bytes(&make_png(256, 256)).is_err());
+        assert!(validate_skin_png_bytes(b"not a png at all 12345678").is_err());
+        assert!(validate_skin_png_bytes(&[0x89, b'P', b'N', b'G']).is_err());
+    }
+
+    #[test]
+    fn saved_servers_persistence_and_dedup() {
+        use super::state::{
+            apply_state_patch, load_state_from, save_state_to, LauncherState, LauncherStatePatch,
+            SavedServer,
+        };
+
+        let dir = std::env::temp_dir().join(format!("vh-saved-servers-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_file = dir.join("launcher-state.json");
+
+        let mut state = LauncherState::default();
+        let patch = LauncherStatePatch {
+            saved_servers: Some(vec![
+                SavedServer {
+                    id: "main".to_string(),
+                    name: "主服".to_string(),
+                    address: "Play.VoxelHaven.GG:25565".to_string(),
+                    loader: Some("hybrid".to_string()),
+                },
+                SavedServer {
+                    id: "dup".to_string(),
+                    name: "重复".to_string(),
+                    address: "play.voxelhaven.gg:25565".to_string(),
+                    loader: None,
+                },
+                SavedServer {
+                    id: "empty".to_string(),
+                    name: "空地址".to_string(),
+                    address: "   ".to_string(),
+                    loader: None,
+                },
+                SavedServer {
+                    id: "dev".to_string(),
+                    name: "测试服".to_string(),
+                    address: "127.0.0.1:25565".to_string(),
+                    loader: Some("fabric".to_string()),
+                },
+            ]),
+            ..LauncherStatePatch::default()
+        };
+        apply_state_patch(&mut state, patch);
+        assert_eq!(state.saved_servers.len(), 2);
+        assert_eq!(state.saved_servers[0].id, "main");
+        assert_eq!(state.saved_servers[1].id, "dev");
+
+        save_state_to(&state_file, &state).unwrap();
+        let reloaded = load_state_from(&state_file);
+        assert_eq!(reloaded.saved_servers, state.saved_servers);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_extras_deserialization_backwards_compat() {
+        use super::manifest_sync::DistributionManifest;
+
+        // Legacy manifest without `extras` must still deserialize cleanly.
+        let legacy: DistributionManifest = serde_json::from_str(
+            r#"{
+              "loader":"hybrid",
+              "minecraftVersion":"1.21.1",
+              "loaderVersion":"21.1.269",
+              "manifestVersion":"1.0.0",
+              "defaultServerAddress":"127.0.0.1:25565",
+              "yggdrasilUrl":"http://127.0.0.1:3800/api/yggdrasil",
+              "serverName":"VoxelHaven",
+              "updatedAt":"2026-01-01T00:00:00Z",
+              "mods":[]
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy.extras.is_empty());
+
+        let with_extras: DistributionManifest = serde_json::from_str(
+            r#"{
+              "loader":"hybrid",
+              "minecraftVersion":"1.21.1",
+              "loaderVersion":"21.1.269",
+              "manifestVersion":"1.1.0",
+              "defaultServerAddress":"127.0.0.1:25565",
+              "yggdrasilUrl":"http://127.0.0.1:3800/api/yggdrasil",
+              "serverName":"VoxelHaven",
+              "updatedAt":"2026-01-01T00:00:00Z",
+              "mods":[],
+              "extras":[{
+                "id":"rp-ui",
+                "name":"VoxelHaven UI Pack",
+                "fileName":"vh-ui.zip",
+                "targetDir":"resourcepacks",
+                "size":1234,
+                "sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "required":true,
+                "enabled":true,
+                "overwriteExisting":false,
+                "description":"UI 资源包",
+                "downloadUrl":"http://127.0.0.1:3800/extras/vh-ui.zip"
+              }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(with_extras.extras.len(), 1);
+        assert_eq!(with_extras.extras[0].target_dir, "resourcepacks");
+        assert!(!with_extras.extras[0].overwrite_existing);
+    }
+
+    #[test]
+    fn read_varint_rejects_overflow_and_malicious_slp_never_panics() {
+        use super::server_ping::{encode_varint, ping_minecraft_server, read_varint};
+        use std::io::{Cursor, Write};
+        use std::net::TcpListener;
+
+        for val in [0, 127, 128, 767, i32::MAX, i32::MIN, -1] {
+            let mut buf = Vec::new();
+            encode_varint(val, &mut buf);
+            let mut cur = Cursor::new(&buf);
+            assert_eq!(read_varint(&mut cur).unwrap(), val);
+        }
+
+        // 5-byte invalid values where the upper 4 bits exceed i32 range.
+        assert!(read_varint(&mut Cursor::new(&[0x80, 0x80, 0x80, 0x80, 0x10])).is_err());
+        assert!(read_varint(&mut Cursor::new(&[0xff, 0xff, 0xff, 0xff, 0x7f])).is_err());
+        // 6 continuation bytes must return Err without shift overflow panic.
+        assert!(read_varint(&mut Cursor::new(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80])).is_err());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80]);
+                let _ = stream.flush();
+            }
+        });
+
+        let res = ping_minecraft_server(&addr, 1500);
+        handle.join().unwrap();
+        assert!(!res.online);
+        assert!(res.error.is_some());
+    }
+
+    #[test]
+    fn skipped_local_resourcepack_is_not_deleted_when_removed_from_server() {
+        use super::manifest_sync::{sha256_bytes, sync_instance};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let managed_bytes = b"PK\x03\x04managed-pack-content".to_vec();
+        let managed_sha = sha256_bytes(&managed_bytes);
+        let keep_bytes = b"player-local-pack".to_vec();
+        let keep_server_bytes = b"PK\x03\x04server-keep-pack".to_vec();
+        let keep_server_sha = sha256_bytes(&keep_server_bytes);
+
+        let dir = std::env::temp_dir().join(format!("vh-extras-skip-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rp_dir = dir.join("resourcepacks");
+        std::fs::create_dir_all(&rp_dir).unwrap();
+        std::fs::write(rp_dir.join("keepme.zip"), &keep_bytes).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+        let phase1_manifest = serde_json::json!({
+            "loader": "hybrid",
+            "minecraftVersion": "1.21.1",
+            "loaderVersion": "21.1.269",
+            "manifestVersion": "1.0.0",
+            "defaultServerAddress": "127.0.0.1:25565",
+            "yggdrasilUrl": format!("{base_url}/api/yggdrasil"),
+            "serverName": "VoxelHaven Test",
+            "updatedAt": "2026-12-30T00:00:00Z",
+            "mods": [],
+            "extras": [
+                {
+                    "id": "keep-id",
+                    "name": "KeepMe",
+                    "fileName": "keepme.zip",
+                    "targetDir": "resourcepacks",
+                    "size": keep_server_bytes.len(),
+                    "sha256": keep_server_sha,
+                    "required": false,
+                    "enabled": true,
+                    "overwriteExisting": false,
+                    "description": "must not overwrite or claim local file",
+                    "downloadUrl": format!("{base_url}/files/keepme.zip")
+                },
+                {
+                    "id": "managed-id",
+                    "name": "Managed",
+                    "fileName": "managed.zip",
+                    "targetDir": "resourcepacks",
+                    "size": managed_bytes.len(),
+                    "sha256": managed_sha,
+                    "required": false,
+                    "enabled": true,
+                    "overwriteExisting": true,
+                    "description": "managed pack",
+                    "downloadUrl": format!("{base_url}/files/managed.zip")
+                }
+            ]
+        })
+        .to_string();
+
+        let phase2_manifest = serde_json::json!({
+            "loader": "hybrid",
+            "minecraftVersion": "1.21.1",
+            "loaderVersion": "21.1.269",
+            "manifestVersion": "1.0.1",
+            "defaultServerAddress": "127.0.0.1:25565",
+            "yggdrasilUrl": format!("{base_url}/api/yggdrasil"),
+            "serverName": "VoxelHaven Test",
+            "updatedAt": "2026-12-30T00:01:00Z",
+            "mods": [],
+            "extras": []
+        })
+        .to_string();
+
+        let current_manifest = Arc::new(Mutex::new(phase1_manifest));
+        let manifest_srv = Arc::clone(&current_manifest);
+        let managed_srv = managed_bytes.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let mut stream = stream;
+                let mut req_buf = [0u8; 1024];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (content_type, body): (&str, Vec<u8>) =
+                    if first_line.starts_with("GET /api/distribution/manifest/") {
+                        (
+                            "application/json",
+                            manifest_srv.lock().unwrap().as_bytes().to_vec(),
+                        )
+                    } else if first_line.starts_with("GET /files/managed.zip") {
+                        ("application/octet-stream", managed_srv.clone())
+                    } else {
+                        ("text/plain", b"not found".to_vec())
+                    };
+                let status = if content_type == "text/plain" {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+
+        let (_, report1) = sync_instance(&base_url, "hybrid", &dir, None).unwrap();
+        assert_eq!(report1.extras_skipped, vec!["resourcepacks/keepme.zip"]);
+        assert_eq!(report1.extras_downloaded, vec!["resourcepacks/managed.zip"]);
+        assert_eq!(std::fs::read(rp_dir.join("keepme.zip")).unwrap(), keep_bytes);
+        let managed_list: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(".vh-managed-extras.json")).unwrap())
+                .unwrap();
+        assert_eq!(managed_list, vec!["resourcepacks/managed.zip"]);
+
+        // Server removes both extras; only the launcher-managed pack may be deleted.
+        *current_manifest.lock().unwrap() = phase2_manifest;
+        let (_, report2) = sync_instance(&base_url, "hybrid", &dir, None).unwrap();
+        assert_eq!(report2.extras_removed, vec!["resourcepacks/managed.zip"]);
+        assert!(!rp_dir.join("managed.zip").exists());
+        assert!(rp_dir.join("keepme.zip").exists());
+        assert_eq!(std::fs::read(rp_dir.join("keepme.zip")).unwrap(), keep_bytes);
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(base_url.trim_start_matches("http://"));
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_servers_and_address_persist_atomically_in_one_patch() {
+        use super::state::{
+            apply_state_patch, load_state_from, save_state_to, LauncherState, LauncherStatePatch,
+            SavedServer,
+        };
+
+        let dir = std::env::temp_dir().join(format!("vh-atomic-server-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_file = dir.join("launcher-state.json");
+
+        let mut state = LauncherState::default();
+        let patch = LauncherStatePatch {
+            server_address: Some("creative.local:25570".to_string()),
+            saved_servers: Some(vec![SavedServer {
+                id: "creative".to_string(),
+                name: "创造服".to_string(),
+                address: "creative.local:25570".to_string(),
+                loader: Some("hybrid".to_string()),
+            }]),
+            ..LauncherStatePatch::default()
+        };
+        apply_state_patch(&mut state, patch);
+        save_state_to(&state_file, &state).unwrap();
+
+        let reloaded = load_state_from(&state_file);
+        assert_eq!(reloaded.server_address, "creative.local:25570");
+        assert_eq!(reloaded.saved_servers.len(), 1);
+        assert_eq!(reloaded.saved_servers[0].name, "创造服");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

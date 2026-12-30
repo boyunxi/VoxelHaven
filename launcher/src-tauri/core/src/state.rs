@@ -4,6 +4,16 @@ use std::path::{Path, PathBuf};
 
 use crate::yggdrasil::{create_offline_profile, AuthProfile};
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedServer {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    #[serde(default)]
+    pub loader: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LauncherState {
@@ -16,6 +26,8 @@ pub struct LauncherState {
     pub java_path: Option<String>,
     #[serde(default)]
     pub auto_connect: bool,
+    #[serde(default)]
+    pub saved_servers: Vec<SavedServer>,
     pub profile: AuthProfile,
 }
 
@@ -30,6 +42,7 @@ impl Default for LauncherState {
             theme: "CLASSIC_OAK".to_string(),
             java_path: None,
             auto_connect: true,
+            saved_servers: Vec::new(),
             profile: create_offline_profile("VoxelPlayer"),
         }
     }
@@ -78,6 +91,7 @@ pub struct LauncherStatePatch {
     #[serde(default, deserialize_with = "deserialize_optional_nullable")]
     pub java_path: Option<Option<String>>,
     pub auto_connect: Option<bool>,
+    pub saved_servers: Option<Vec<SavedServer>>,
 }
 
 pub fn apply_state_patch(state: &mut LauncherState, patch: LauncherStatePatch) {
@@ -125,6 +139,47 @@ pub fn apply_state_patch(state: &mut LauncherState, patch: LauncherStatePatch) {
     }
     if let Some(ac) = patch.auto_connect {
         state.auto_connect = ac;
+    }
+    if let Some(servers) = patch.saved_servers {
+        let mut seen = std::collections::HashSet::new();
+        let mut deduped = Vec::new();
+        for s in servers {
+            let addr = s.address.trim().to_string();
+            if addr.is_empty() {
+                continue;
+            }
+            let key = addr.to_ascii_lowercase();
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let id_trimmed = s.id.trim();
+            let id = if id_trimmed.is_empty() {
+                key
+            } else {
+                id_trimmed.to_string()
+            };
+            let name_trimmed = s.name.trim();
+            let name = if name_trimmed.is_empty() {
+                addr.clone()
+            } else {
+                name_trimmed.to_string()
+            };
+            let loader = s.loader.and_then(|l| {
+                let t = l.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            });
+            deduped.push(SavedServer {
+                id,
+                name,
+                address: addr,
+                loader,
+            });
+        }
+        state.saved_servers = deduped;
     }
 }
 
