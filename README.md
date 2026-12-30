@@ -45,30 +45,36 @@ VoxelHaven/
 
 ## 快速启动与打包
 
-```bash
-# 1. 下载并缓存 Sinytra Connector + Forgified Fabric API + ConnectorExtras（并部署探针模组）
-./scripts/setup-hybrid-runtime.sh
+> 环境要求：**Node.js ≥ 22**（E2E 脚本使用内置 `WebSocket`）、**Java 21**（Minecraft 1.21.1 运行时；Gradle 宿主如需运行 Fabric Loom 请使用默认 JDK 25+）与 **Rust/Cargo**。
 
-# 2. 全栈构建（双端 Mod + Fabric Probe + Web 后台 + Tauri 前端与 Rust 核心）
+```bash
+# 1. 先全栈构建（双端 Mod + Fabric Probe + Web 后台 + Tauri 前端与 Rust 核心）
 ./scripts/build-all.sh
 
-# 3. 启动 Web 管理后台 (:3800)
+# 2. 下载并校验 Sinytra Connector + Forgified Fabric API + ConnectorExtras，
+#    部署探针到 Hybrid 运行目录并同步开发服 bridgeToken（默认 vh_demo_local_token）
+./scripts/setup-hybrid-runtime.sh
+
+# 3. 打包可直接运行的 Hybrid 双核服务端发行目录（已内置 NeoForge 21.1.269 libraries 与 unix_args.txt）
+./scripts/package-server.sh hybrid
+# 如需覆盖已有 world/ 存档目录，显式传入 FORCE=1
+
+# 以下 3 步请分别在独立终端运行（第 4、5 步为前台阻塞进程）：
+# 终端 A：启动 Web 管理后台 (:3800)
 ./scripts/dev-start.sh
 
-# 4. 打包 Hybrid 双核服务端发行目录（或 fabric / neoforge）
-./scripts/package-server.sh hybrid
+# 终端 B：运行双核服务端开发联调（客户端可将 runHybridServer 替换为 runHybridClient）
+(cd mods && ./gradlew :neoforge:runHybridServer --no-daemon)
 
-# 5. 运行双核服务端/客户端开发联调
-cd mods && ./gradlew :neoforge:runHybridServer --no-daemon
-cd mods && ./gradlew :neoforge:runHybridClient --no-daemon
-
-# 6. 执行全链路桥接 E2E 验证（含 /vhfabric 纯 Fabric 指令与混合模组识别）
+# 终端 C：执行全链路桥接 E2E 验证（含管理员登录校验、/vhfabric 纯 Fabric 指令与混合模组识别）
 node scripts/verify-live-bridge.mjs --expected-loader NeoForge --expect-hybrid
 ```
 
-## 默认测试账号与 CLI 示例
+> 说明：当前阶段 Tauri 启动器完成 **SHA-256 增量模组同步、Yggdrasil 登录与 JVM 参数预览**；完整 Mojang / NeoForge / Fabric 运行时 classpath 自动引导将于 PR #2 实装。
 
-- Web 皮肤站 / Yggdrasil 默认管理员：`SteveAdmin` / `voxelhaven123`
+## 默认管理员账号与 CLI 示例
+
+- Web 管理后台 / 外置皮肤站默认管理员：`SteveAdmin` / `voxelhaven123`（所有后台写接口与 `/ws/console` 均需管理员 Bearer Token 鉴权，生产环境请立即修改密码与 `bridgeToken`）
 - 原生 Rust CLI 示例：
   ```bash
   launcher/src-tauri/target/debug/vh-launcher-cli status --loader hybrid
