@@ -13,10 +13,10 @@
     "windows": [
       {
         "title": "VoxelHaven 体素秘境 · 专属启动器",
-        "width": 960,
-        "height": 680,
-        "minWidth": 760,
-        "minHeight": 560,
+        "width": 1040,
+        "height": 760,
+        "minWidth": 820,
+        "minHeight": 620,
         "resizable": true
       }
     ],

@@ -40,7 +40,8 @@ VoxelHaven/
    - 完整实现 Authlib-Injector / Yggdrasil 协议（自动生成 4096 位 RSA 密钥对签名皮肤与披风）。
    - 支持 **Hybrid / NeoForge / Fabric** 三套带 **SHA-256 校验**的分发清单，并提供 `.jar` 上传零依赖自动识别（读取 `fabric.mod.json` / `META-INF/neoforge.mods.toml`）。
 5. **Tauri v2 + Rust 专属跨加载器启动器**
-   - 默认启用 **Hybrid 1.21.1（NeoForge + Fabric 混装）** 模式，独立纯 Rust 核心 Crate `voxelhaven-launcher-core`（含 SHA-256 增量同步、Minecraft 离线 UUID v3、Yggdrasil 登录、G1GC / Authlib-Injector JVM 指令构建器与无头 CLI `vh-launcher-cli`）。
+   - 默认启用 **Hybrid 1.21.1（NeoForge + Fabric 混装）** 模式，独立纯 Rust 核心 Crate `voxelhaven-launcher-core`（含 **Java 21 智能探测**、**Authlib-Injector 多镜像自动缓存与 SHA-256 校验**、**MC 1.21.1 + NeoForge 21.1.269 / Fabric 0.20.1 运行时自动拉取**、**真实 `-p` / `-cp` JVM 参数构建器**、SHA-256 增量模组同步、Minecraft 离线 UUID v3、Yggdrasil 登录与无头 CLI `vh-launcher-cli`）。
+   - Tauri v2 桌面端已支持全异步命令、**真·一键进游戏 / 停止进程生命周期管理**、实时下载进度条以及可筛选/搜索/复制的 **实时游戏日志控制台 (`LogConsole`)**。
    - Arch/CachyOS Linux 打包原生桌面窗口前需安装：`sudo pacman -S webkit2gtk-4.1`。
 
 ## 快速启动与打包
@@ -70,14 +71,16 @@ VoxelHaven/
 node scripts/verify-live-bridge.mjs --expected-loader NeoForge --expect-hybrid
 ```
 
-> 说明：当前阶段 Tauri 启动器完成 **SHA-256 增量模组同步、Yggdrasil 登录与 JVM 参数预览**；完整 Mojang / NeoForge / Fabric 运行时 classpath 自动引导将于 PR #2 实装。
+> 说明：Tauri 启动器现已实装 **Java 21 自动探测、Authlib-Injector 多镜像缓存、MC 1.21.1 + NeoForge / Fabric 真实运行时引导、`-p` / `-cp` 参数装配与实时日志控制台**；共享运行时缓存位于 `~/.voxelhaven/runtime/`，跨 `hybrid` / `neoforge` / `fabric` 实例复用 `libraries/` 与 `assets/`。
 
 ## 默认管理员账号与 CLI 示例
 
 - Web 管理后台 / 外置皮肤站默认管理员：`SteveAdmin` / `voxelhaven123`（所有后台写接口与 `/ws/console` 均需管理员 Bearer Token 鉴权，生产环境请立即修改密码与 `bridgeToken`）
 - 原生 Rust CLI 示例：
   ```bash
+  launcher/src-tauri/target/debug/vh-launcher-cli java
   launcher/src-tauri/target/debug/vh-launcher-cli status --loader hybrid
+  launcher/src-tauri/target/debug/vh-launcher-cli prepare --loader hybrid --with-authlib
   launcher/src-tauri/target/debug/vh-launcher-cli sync --loader hybrid --instance-dir /tmp/vh-hybrid
   launcher/src-tauri/target/debug/vh-launcher-cli launch --loader hybrid --mode yggdrasil --user SteveAdmin
   ```

@@ -1,16 +1,39 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Cpu, Play, RefreshCw, Shield, Terminal, User } from 'lucide-react';
 import {
+  AlertTriangle,
+  CheckCircle2,
+  Cpu,
+  Play,
+  RefreshCw,
+  Shield,
+  Square,
+  User,
+  Wrench,
+} from 'lucide-react';
+import LogConsole from './components/LogConsole';
+import {
+  detectJavaRuntimes,
   fetchManifest,
+  getGameLogs,
+  getGameStatus,
   getLauncherState,
   isTauriRuntime,
-  launchGame,
   loginAccount,
+  onBootstrapProgress,
+  onGameLog,
+  onGameState,
+  oneClickLaunch,
+  prepareAndSync,
   saveLauncherState,
-  syncAndPrepare,
+  stopGame,
   type AuthProfile,
+  type BootstrapProgress,
   type DistributionManifest,
+  type GameLogEvent,
+  type GameStateEvent,
+  type JavaDetectionReport,
   type LoaderKind,
+  type RuntimeSummary,
 } from './tauriApi';
 
 const THEMES = [
@@ -24,16 +47,29 @@ export default function App() {
   const [panelUrl, setPanelUrl] = useState('http://127.0.0.1:3800');
   const [loader, setLoader] = useState<LoaderKind>('hybrid');
   const [theme, setTheme] = useState('CLASSIC_OAK');
-  const [memoryMb, setMemoryMb] = useState(3072);
+  const [memoryMb, setMemoryMb] = useState(4096);
   const [serverAddress, setServerAddress] = useState('127.0.0.1:25565');
+  const [autoConnect, setAutoConnect] = useState(false);
+  const [javaPath, setJavaPath] = useState('');
+  const [javaReport, setJavaReport] = useState<JavaDetectionReport | null>(null);
   const [mode, setMode] = useState<'offline' | 'yggdrasil'>('offline');
   const [username, setUsername] = useState('VoxelPlayer');
   const [password, setPassword] = useState('');
   const [profile, setProfile] = useState<AuthProfile | null>(null);
   const [manifest, setManifest] = useState<DistributionManifest | null>(null);
+  const [runtimeSummary, setRuntimeSummary] = useState<RuntimeSummary | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [progress, setProgress] = useState<BootstrapProgress | null>(null);
   const [launchCmd, setLaunchCmd] = useState<string | null>(null);
-  const [syncing, setSyncing] = useState(false);
+  const [busy, setBusy] = useState<'idle' | 'prepare' | 'launch' | 'stop'>('idle');
+  const [logs, setLogs] = useState<GameLogEvent[]>([]);
+  const [gameState, setGameState] = useState<GameStateEvent>({
+    running: false,
+    pid: null,
+    loader: null,
+    exitCode: null,
+    message: '就绪',
+  });
 
   const inTauri = isTauriRuntime();
 
@@ -48,10 +84,37 @@ export default function App() {
       setTheme(s.theme);
       setMemoryMb(s.memoryMb);
       setServerAddress(s.serverAddress);
+      setAutoConnect(Boolean(s.autoConnect));
+      setJavaPath(s.javaPath || '');
       setProfile(s.profile);
       setUsername(s.profile?.username || 'VoxelPlayer');
       setMode(s.profile?.mode || 'offline');
     });
+    detectJavaRuntimes().then(setJavaReport).catch(() => {});
+    getGameLogs().then(setLogs).catch(() => {});
+    getGameStatus().then(setGameState).catch(() => {});
+
+    let active = true;
+    const unsubs: Array<() => void> = [];
+    onBootstrapProgress((p) => {
+      if (active) setProgress(p);
+    }).then((u) => unsubs.push(u));
+    onGameLog((evt) => {
+      if (active) {
+        setLogs((prev) => {
+          const next = [...prev, evt];
+          return next.length > 800 ? next.slice(next.length - 800) : next;
+        });
+      }
+    }).then((u) => unsubs.push(u));
+    onGameState((st) => {
+      if (active) setGameState(st);
+    }).then((u) => unsubs.push(u));
+
+    return () => {
+      active = false;
+      unsubs.forEach((u) => u());
+    };
   }, []);
 
   useEffect(() => {
@@ -60,54 +123,108 @@ export default function App() {
       .catch(() => setManifest(null));
   }, [loader, panelUrl]);
 
+  const persistCurrentSettings = async (overrideJavaPath?: string) => {
+    const jp = overrideJavaPath !== undefined ? overrideJavaPath : javaPath;
+    await saveLauncherState({
+      panelUrl,
+      loader,
+      memoryMb,
+      serverAddress,
+      theme,
+      javaPath: jp.trim() ? jp.trim() : null,
+      autoConnect,
+    });
+  };
+
+  const handleRescanJava = async (overridePath?: string) => {
+    try {
+      await persistCurrentSettings(overridePath);
+      const report = await detectJavaRuntimes();
+      setJavaReport(report);
+    } catch (e: unknown) {
+      setStatusMsg(`Java 探测失败: ${String(e)}`);
+    }
+  };
+
   const handleLogin = async () => {
     try {
       setStatusMsg('正在验证账号...');
-      await saveLauncherState({ panelUrl });
+      await persistCurrentSettings();
       const next = await loginAccount(mode, username, password);
       setProfile(next);
-      setStatusMsg(`已切换账号: ${next.username} (${next.mode === 'yggdrasil' ? 'Yggdrasil 外置' : '离线'})`);
-    } catch (e: any) {
+      setStatusMsg(
+        `已切换账号: ${next.username} (${next.mode === 'yggdrasil' ? 'Yggdrasil 外置' : '离线'})`,
+      );
+    } catch (e: unknown) {
       setStatusMsg(`登录失败: ${String(e)}`);
     }
   };
 
-  const handleSync = async () => {
+  const handlePrepare = async () => {
     try {
-      setSyncing(true);
-      setStatusMsg('正在通过 Rust 核心校验 SHA-256 并同步模组...');
-      await saveLauncherState({ panelUrl, loader, memoryMb, serverAddress, theme });
-      const res = await syncAndPrepare(loader);
+      setBusy('prepare');
+      setStatusMsg('正在准备 MC 1.21.1 运行时与校验模组...');
+      await persistCurrentSettings();
+      const res = await prepareAndSync(loader);
       setManifest(res.manifest);
+      setRuntimeSummary(res.runtime);
       setLaunchCmd(res.launchCommand);
       setStatusMsg(
-        `同步完成！下载 ${res.report.downloaded.length} 个 · 校验通过 ${res.report.verified.length} 个 · 清理 ${res.report.removed.length} 个`,
+        `环境就绪！${res.runtime.versionId} · 模组下载 ${res.report.downloaded.length}/校验 ${res.report.verified.length} · classpath ${res.runtime.classpathCount}`,
       );
-    } catch (e: any) {
-      setStatusMsg(`同步失败: ${String(e)}`);
+    } catch (e: unknown) {
+      setStatusMsg(`准备失败: ${String(e)}`);
     } finally {
-      setSyncing(false);
+      setBusy('idle');
     }
   };
 
-  const handleLaunch = async () => {
+  const handleOneClickLaunch = async () => {
     try {
-      const res = await launchGame(loader);
+      setBusy('launch');
+      setStatusMsg(`正在准备并一键启动 ${loader.toUpperCase()} 1.21.1...`);
+      await persistCurrentSettings();
+      const res = await oneClickLaunch(loader);
+      setRuntimeSummary(res.runtime);
       setLaunchCmd(res.launchCommand);
-      setStatusMsg(`已拉起游戏进程 PID ${res.pid}`);
-    } catch (e: any) {
+      setStatusMsg(
+        `已拉起游戏进程 PID ${res.pid} (${res.runtime.versionId})，实时日志流已连接`,
+      );
+    } catch (e: unknown) {
       setStatusMsg(`启动失败: ${String(e)}`);
+    } finally {
+      setBusy('idle');
     }
   };
+
+  const handleStopGame = async () => {
+    try {
+      setBusy('stop');
+      await stopGame();
+      setStatusMsg('已发送停止信号');
+    } catch (e: unknown) {
+      setStatusMsg(`停止失败: ${String(e)}`);
+    } finally {
+      setBusy('idle');
+    }
+  };
+
+  const recJava = javaReport?.recommended;
+  const javaBadgeColor = !recJava
+    ? '#ff6b6b'
+    : recJava.majorVersion === 21
+      ? '#53e08e'
+      : '#fbbf24';
 
   return (
     <div className="min-h-screen flex items-center justify-center p-4">
-      <div className="w-full max-w-3xl pixel-panel p-5 space-y-4">
+      <div className="w-full max-w-4xl pixel-panel p-5 space-y-3.5">
         {/* Hero */}
         <div
           className="pixel-well p-4 flex flex-wrap items-center justify-between gap-3"
           style={{
-            backgroundImage: 'linear-gradient(135deg, rgba(232,185,76,0.14), rgba(74,215,223,0.08))',
+            backgroundImage:
+              'linear-gradient(135deg, rgba(232,185,76,0.14), rgba(74,215,223,0.08))',
           }}
         >
           <div>
@@ -121,7 +238,7 @@ export default function App() {
               </span>
             </div>
             <p className="text-xs mt-1" style={{ color: 'var(--muted)' }}>
-              原生跨平台定制启动器 · Minecraft 1.21.1 双加载器 SHA-256 增量同步
+              原生跨平台定制启动器 · MC 1.21.1 + NeoForge/Fabric 运行时自动拉取与真·一键进游戏
             </p>
           </div>
           <div className="flex gap-1.5">
@@ -155,9 +272,76 @@ export default function App() {
           ))}
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {/* Java 21 & Runtime Diagnostics Bar */}
+        <div className="pixel-well px-3.5 py-2.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <span
+                className="inline-block w-2.5 h-2.5 border border-black"
+                style={{ background: javaBadgeColor }}
+              />
+              <span className="font-semibold">Java 运行时：</span>
+              <span className="font-mono text-[11px]">
+                {recJava
+                  ? `Java ${recJava.majorVersion} (${recJava.vendor} · ${recJava.versionString})`
+                  : '未检测到 Java 21+'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 text-[11px]" style={{ color: 'var(--muted)' }}>
+              {runtimeSummary && (
+                <span>
+                  {runtimeSummary.versionId} · cp:{runtimeSummary.classpathCount} · mp:
+                  {runtimeSummary.modulePathCount}
+                  {runtimeSummary.authlibVersion
+                    ? ` · authlib v${runtimeSummary.authlibVersion}`
+                    : ''}
+                </span>
+              )}
+              <button
+                onClick={() => handleRescanJava()}
+                className="pixel-btn px-2 py-0.5 text-[11px] flex items-center gap-1"
+              >
+                <RefreshCw className="w-3 h-3" /> 重新探测
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={javaPath}
+              onChange={(e) => {
+                setJavaPath(e.target.value);
+                handleRescanJava(e.target.value);
+              }}
+              className="px-2 py-1 text-[11px] bg-black/35 border border-black outline-none max-w-xs"
+            >
+              <option value="">自动选择（优先 Java 21）</option>
+              {javaReport?.candidates.map((c) => (
+                <option key={c.path} value={c.path}>
+                  Java {c.majorVersion} · {c.vendor} ({c.source})
+                </option>
+              ))}
+            </select>
+            <input
+              value={javaPath}
+              onChange={(e) => setJavaPath(e.target.value)}
+              onBlur={() => handleRescanJava()}
+              placeholder="可选：自定义 java 可执行文件路径"
+              className="flex-1 min-w-[200px] px-2 py-1 text-[11px] font-mono bg-black/35 border border-black outline-none"
+            />
+          </div>
+
+          {javaReport?.warning && (
+            <div className="text-[11px] flex items-center gap-1.5" style={{ color: '#fbbf24' }}>
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>{javaReport.warning}</span>
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
           {/* Account Card */}
-          <div className="pixel-well p-4 space-y-2.5">
+          <div className="pixel-well p-3.5 space-y-2.5">
             <div className="text-xs font-semibold flex items-center gap-1.5" style={{ color: 'var(--muted)' }}>
               <User className="w-3.5 h-3.5" /> 玩家账号与 Yggdrasil 登录
             </div>
@@ -174,7 +358,7 @@ export default function App() {
                   mode === 'yggdrasil' ? 'pixel-btn-accent' : 'pixel-btn'
                 }`}
               >
-                <Shield className="w-3 h-3" /> 外置登录
+                <Shield className="w-3 h-3" /> 外置登录（自动缓存 Authlib）
               </button>
             </div>
             <input
@@ -198,7 +382,7 @@ export default function App() {
           </div>
 
           {/* Memory & Server */}
-          <div className="pixel-well p-4 space-y-2.5">
+          <div className="pixel-well p-3.5 space-y-2">
             <div className="text-xs font-semibold" style={{ color: 'var(--muted)' }}>
               JVM 内存与分发/直连地址
             </div>
@@ -223,17 +407,31 @@ export default function App() {
               placeholder="Web 分发后台 (http://127.0.0.1:3800)"
               className="w-full px-2.5 py-1.5 text-xs bg-black/30 border border-black outline-none"
             />
-            <input
-              value={serverAddress}
-              onChange={(e) => setServerAddress(e.target.value)}
-              placeholder="服务器直连地址 (127.0.0.1:25565)"
-              className="w-full px-2.5 py-1.5 text-xs bg-black/30 border border-black outline-none"
-            />
+            <div className="flex items-center gap-2">
+              <input
+                value={serverAddress}
+                onChange={(e) => setServerAddress(e.target.value)}
+                placeholder="服务器地址 (127.0.0.1:25565)"
+                className="flex-1 px-2.5 py-1.5 text-xs bg-black/30 border border-black outline-none"
+              />
+              <label
+                className="text-[11px] flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                style={{ color: 'var(--muted)' }}
+                title="勾选后传入 --quickPlayMultiplayer 跳过主菜单直接连服"
+              >
+                <input
+                  type="checkbox"
+                  checked={autoConnect}
+                  onChange={(e) => setAutoConnect(e.target.checked)}
+                />
+                启动直连
+              </label>
+            </div>
             <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
               远端清单模组数: {manifest?.mods?.length ?? 0} 个 · 版本 v{manifest?.manifestVersion ?? '1.1.0'}
             </div>
             {manifest?.mods && manifest.mods.length > 0 && (
-              <div className="flex flex-wrap gap-1 pt-1">
+              <div className="flex flex-wrap gap-1">
                 {manifest.mods.slice(0, 6).map((m) => (
                   <span
                     key={m.id}
@@ -253,22 +451,72 @@ export default function App() {
 
         {/* Actions */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          {gameState.running ? (
+            <button
+              onClick={handleStopGame}
+              disabled={busy === 'stop'}
+              className="sm:col-span-2 py-3 text-sm font-bold border-2 border-black flex items-center justify-center gap-2 cursor-pointer"
+              style={{ background: '#d94848', color: '#fff' }}
+            >
+              <Square className="w-4 h-4" />
+              {busy === 'stop' ? '正在停止游戏...' : `停止游戏 (PID ${gameState.pid})`}
+            </button>
+          ) : (
+            <button
+              onClick={handleOneClickLaunch}
+              disabled={!inTauri || busy !== 'idle'}
+              className="sm:col-span-2 pixel-btn-accent py-3 text-sm flex items-center justify-center gap-2 disabled:opacity-55"
+            >
+              {busy === 'launch' ? (
+                <RefreshCw className="w-4 h-4 animate-spin" />
+              ) : (
+                <Play className="w-4 h-4" />
+              )}
+              {busy === 'launch'
+                ? '正在拉取运行时并启动游戏...'
+                : `真·一键进游戏 (${loader.toUpperCase()} 1.21.1)`}
+            </button>
+          )}
           <button
-            onClick={handleSync}
-            disabled={syncing}
-            className="sm:col-span-2 pixel-btn-accent py-3 text-sm flex items-center justify-center gap-2"
+            onClick={handlePrepare}
+            disabled={!inTauri || busy !== 'idle' || gameState.running}
+            className="pixel-btn py-3 text-sm flex items-center justify-center gap-1.5 disabled:opacity-55"
           >
-            {syncing ? <RefreshCw className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-            {syncing ? 'Rust 核心校验同步中...' : `同步 ${loader.toUpperCase()} 1.21.1 模组并预览启动指令`}
-          </button>
-          <button
-            onClick={handleLaunch}
-            disabled={!inTauri}
-            className="pixel-btn py-3 text-sm flex items-center justify-center gap-1.5 disabled:opacity-50"
-          >
-            <Play className="w-4 h-4" /> 直接启动
+            {busy === 'prepare' ? (
+              <RefreshCw className="w-4 h-4 animate-spin" />
+            ) : (
+              <Wrench className="w-4 h-4" />
+            )}
+            仅同步与准备环境
           </button>
         </div>
+
+        {/* Live Progress Bar */}
+        {progress && (busy !== 'idle' || progress.stage === 'done') && (
+          <div className="pixel-well p-2.5 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="truncate pr-2">
+                <span className="font-mono uppercase mr-1.5" style={{ color: 'var(--accent)' }}>
+                  [{progress.stage}]
+                </span>
+                {progress.message}
+              </span>
+              <span className="font-mono shrink-0" style={{ color: 'var(--accent)' }}>
+                {progress.total > 1 ? `${progress.current}/${progress.total} · ` : ''}
+                {progress.percent.toFixed(0)}%
+              </span>
+            </div>
+            <div className="h-2.5 bg-black/50 border border-black overflow-hidden">
+              <div
+                className="h-full transition-all duration-150"
+                style={{
+                  width: `${Math.max(2, Math.min(100, progress.percent))}%`,
+                  background: 'var(--accent)',
+                }}
+              />
+            </div>
+          </div>
+        )}
 
         {statusMsg && (
           <div className="pixel-well px-3 py-2 text-xs flex items-center gap-2">
@@ -277,14 +525,13 @@ export default function App() {
           </div>
         )}
 
-        {launchCmd && (
-          <div className="pixel-well p-3 space-y-1">
-            <div className="text-[11px] flex items-center gap-1" style={{ color: 'var(--muted)' }}>
-              <Terminal className="w-3 h-3" /> Rust JVM 构建器输出（含 Authlib-Injector / 快速直连）
-            </div>
-            <pre className="text-[10px] overflow-x-auto whitespace-pre-wrap opacity-90">{launchCmd}</pre>
-          </div>
-        )}
+        {/* Real-time Game Log Console */}
+        <LogConsole
+          logs={logs}
+          gameState={gameState}
+          launchCommand={launchCmd}
+          onClearLogs={() => setLogs([])}
+        />
       </div>
     </div>
   );

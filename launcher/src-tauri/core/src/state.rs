@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::yggdrasil::{create_offline_profile, AuthProfile};
 
@@ -12,6 +12,10 @@ pub struct LauncherState {
     pub memory_mb: u32,
     pub server_address: String,
     pub theme: String,
+    #[serde(default)]
+    pub java_path: Option<String>,
+    #[serde(default)]
+    pub auto_connect: bool,
     pub profile: AuthProfile,
 }
 
@@ -23,8 +27,111 @@ impl Default for LauncherState {
             memory_mb: 4096,
             server_address: "127.0.0.1:25565".to_string(),
             theme: "CLASSIC_OAK".to_string(),
+            java_path: None,
+            auto_connect: false,
             profile: create_offline_profile("VoxelPlayer"),
         }
+    }
+}
+
+fn deserialize_optional_nullable<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// Partial update payload where omitted `javaPath` deserializes to `None` (no change)
+/// and explicit `"javaPath": null` deserializes to `Some(None)` (clear saved override).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LauncherStatePatch {
+    pub panel_url: Option<String>,
+    pub loader: Option<String>,
+    pub memory_mb: Option<u32>,
+    pub server_address: Option<String>,
+    pub theme: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub java_path: Option<Option<String>>,
+    pub auto_connect: Option<bool>,
+}
+
+pub fn apply_state_patch(state: &mut LauncherState, patch: LauncherStatePatch) {
+    if let Some(u) = patch.panel_url {
+        let trimmed = u.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            state.panel_url = trimmed.to_string();
+        }
+    }
+    if let Some(l) = patch.loader {
+        if l == "hybrid" || l == "fabric" || l == "neoforge" {
+            state.loader = l;
+        }
+    }
+    if let Some(m) = patch.memory_mb {
+        state.memory_mb = m.clamp(1024, 16384);
+    }
+    if let Some(a) = patch.server_address {
+        state.server_address = a.trim().to_string();
+    }
+    if let Some(t) = patch.theme {
+        state.theme = t;
+    }
+    if let Some(jp) = patch.java_path {
+        state.java_path = jp.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+    }
+    if let Some(ac) = patch.auto_connect {
+        state.auto_connect = ac;
+    }
+}
+
+/// Backup-swap overwrite strategy so Windows can safely replace existing corrupted files
+/// without losing the previous file if the rename fails.
+pub fn replace_file_via_backup(tmp: &Path, dest: &Path) -> Result<(), String> {
+    if !dest.exists() {
+        return fs::rename(tmp, dest)
+            .map_err(|e| format!("落盘文件 {} 失败: {e}", dest.display()));
+    }
+    let fname = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let backup = dest.with_file_name(format!(".{fname}.bak.tmp"));
+    if backup.exists() {
+        let _ = fs::remove_file(&backup);
+    }
+    fs::rename(dest, &backup)
+        .map_err(|e| format!("备份旧文件 {} 失败: {e}", dest.display()))?;
+    match fs::rename(tmp, dest) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::rename(&backup, dest);
+            Err(format!("替换文件 {} 失败: {e}", dest.display()))
+        }
+    }
+}
+
+/// Replaces `dest` with `tmp`, overwriting any existing file safely across Unix and Windows.
+pub fn replace_file_safely(tmp: &Path, dest: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        fs::rename(tmp, dest).map_err(|e| format!("落盘文件 {} 失败: {e}", dest.display()))
+    }
+    #[cfg(windows)]
+    {
+        replace_file_via_backup(tmp, dest)
     }
 }
 
@@ -51,26 +158,45 @@ pub fn default_instance_dir(loader: &str) -> PathBuf {
     voxelhaven_home_dir().join("instances").join(safe_loader)
 }
 
-pub fn load_state() -> LauncherState {
-    let path = state_file_path();
-    if let Ok(content) = fs::read_to_string(&path) {
+pub fn default_runtime_dir() -> PathBuf {
+    voxelhaven_home_dir().join("runtime")
+}
+
+pub fn load_state_from(path: &Path) -> LauncherState {
+    if let Ok(content) = fs::read_to_string(path) {
         if let Ok(state) = serde_json::from_str::<LauncherState>(&content) {
             return state;
         }
     }
-    let state = LauncherState::default();
-    let _ = save_state(&state);
-    state
+    LauncherState::default()
 }
 
-pub fn save_state(state: &LauncherState) -> Result<(), String> {
-    let path = state_file_path();
+pub fn save_state_to(path: &Path, state: &LauncherState) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
     }
     let json = serde_json::to_string_pretty(state).map_err(|e| format!("序列化配置失败: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("写入配置失败: {e}"))?;
-    Ok(())
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("launcher-state.json");
+    let tmp = path.with_file_name(format!(".{fname}.tmp"));
+    fs::write(&tmp, json).map_err(|e| format!("写入临时配置失败: {e}"))?;
+    replace_file_safely(&tmp, path)
+}
+
+pub fn load_state() -> LauncherState {
+    let path = state_file_path();
+    if path.is_file() {
+        return load_state_from(&path);
+    }
+    let state = LauncherState::default();
+    let _ = save_state_to(&path, &state);
+    state
+}
+
+pub fn save_state(state: &LauncherState) -> Result<(), String> {
+    save_state_to(&state_file_path(), state)
 }
 
 impl LauncherState {
