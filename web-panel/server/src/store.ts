@@ -211,6 +211,7 @@ export interface StoreState {
   tokens: TokenRecord[];
   modulePolicy: Record<string, { name: string; description: string; enabled: boolean }>;
   personalization?: ServerPersonalizationConfig;
+  personalizationPendingSync?: boolean;
   manifests: Record<LoaderType, LoaderManifest>;
 }
 

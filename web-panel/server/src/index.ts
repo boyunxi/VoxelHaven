@@ -141,13 +141,33 @@ function bumpAccountVersion(acc: AccountRecord): void {
   acc.version = (acc.version || 1) + 1;
 }
 
-async function getEffectiveNickChangeCost(): Promise<number> {
+function getEffectiveNickChangeCost(): number {
   const store = getStore();
-  const live = await bridgeFetch('/api/personalization');
-  if (live.ok && typeof live.data?.nickChangeCostCoins === 'number' && Number.isFinite(live.data.nickChangeCostCoins)) {
-    return Math.max(0, Math.round(live.data.nickChangeCostCoins));
-  }
   return Math.max(0, Math.round(store.personalization?.nickChangeCostCoins ?? 0));
+}
+
+let syncingPendingPersonalization = false;
+async function syncPendingPersonalizationIfNeeded(): Promise<boolean> {
+  const store = getStore();
+  if (!store.personalizationPendingSync || syncingPendingPersonalization) {
+    return !store.personalizationPendingSync;
+  }
+  syncingPendingPersonalization = true;
+  try {
+    const payload = store.personalization ?? defaultPersonalization();
+    const live = await bridgeFetch('/api/personalization', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (live.ok) {
+      store.personalizationPendingSync = false;
+      saveStore(store);
+      return true;
+    }
+    return false;
+  } finally {
+    syncingPendingPersonalization = false;
+  }
 }
 
 async function pushAccountSyncToServer(acc: AccountRecord): Promise<boolean> {
@@ -280,6 +300,7 @@ function getDemoStatus() {
 
 // --- Bridge APIs ---
 app.get('/api/bridge/status', async (_req: Request, res: Response) => {
+  await syncPendingPersonalizationIfNeeded();
   const live = await bridgeFetch('/api/status');
   if (live.ok) {
     res.json({ ...live.data, demoMode: false });
@@ -413,11 +434,13 @@ app.get('/api/bridge/config', (_req: Request, res: Response) => {
 
 app.get('/api/bridge/personalization', async (_req: Request, res: Response) => {
   const store = getStore();
+  await syncPendingPersonalizationIfNeeded();
   const live = await bridgeFetch('/api/personalization');
   const serverMods = await bridgeFetch('/api/server-mods');
   res.json({
     demoMode: !live.ok,
-    personalization: live.ok ? live.data : (store.personalization ?? defaultPersonalization()),
+    pendingSync: Boolean(store.personalizationPendingSync),
+    personalization: store.personalization ?? defaultPersonalization(),
     liveServerMods: serverMods.ok && Array.isArray(serverMods.data?.mods) ? serverMods.data.mods : [],
     skippedServerOnlyMods:
       serverMods.ok && Array.isArray(serverMods.data?.skippedServerOnlyMods)
@@ -470,7 +493,9 @@ app.post('/api/bridge/personalization', requireAdmin, async (req: Request, res: 
     method: 'POST',
     body: JSON.stringify(next),
   });
-  res.json({ ok: true, syncedLive: live.ok, personalization: next });
+  store.personalizationPendingSync = !live.ok;
+  saveStore(store);
+  res.json({ ok: true, syncedLive: live.ok, pendingSync: !live.ok, personalization: next });
 });
 
 // --- Accounts & Skin Station APIs ---
@@ -605,9 +630,9 @@ app.post('/api/accounts/register', (req: Request, res: Response) => {
 });
 
 // --- Player Self-Service & Unified StarCoin Cosmetics Shop ---
-app.get('/api/player/me', requirePlayer, async (req: Request, res: Response) => {
+app.get('/api/player/me', requirePlayer, (req: Request, res: Response) => {
   const acc = findPlayerAccountByToken(extractBearerToken(req))!;
-  const nickChangeCostCoins = await getEffectiveNickChangeCost();
+  const nickChangeCostCoins = getEffectiveNickChangeCost();
   res.json({
     uuid: acc.uuid,
     uuidNoDash: acc.uuidNoDash,
@@ -634,7 +659,7 @@ app.patch('/api/player/profile', requirePlayer, async (req: Request, res: Respon
         res.status(409).json({ error: '该中文昵称与现有账号的用户名或昵称冲突' });
         return;
       }
-      const renameCost = await getEffectiveNickChangeCost();
+      const renameCost = getEffectiveNickChangeCost();
       if (renameCost > 0 && acc.starCoins < renameCost) {
         res.status(400).json({ error: `星币不足！改名需要 ${renameCost} 星币，当前仅剩 ${acc.starCoins}` });
         return;
@@ -783,6 +808,11 @@ app.post('/api/shop/equip', requirePlayer, async (req: Request, res: Response) =
 });
 
 // --- Internal MC Server <-> Account Center Authoritative Ledger APIs (protected by bridgeToken) ---
+app.get('/api/internal/personalization', requireBridgeToken, (_req: Request, res: Response) => {
+  const store = getStore();
+  res.json(store.personalization ?? defaultPersonalization());
+});
+
 app.get('/api/internal/account/:uuid', requireBridgeToken, (req: Request, res: Response) => {
   const store = getStore();
   const raw = String(req.params.uuid).replaceAll('-', '').toLowerCase();
@@ -935,10 +965,8 @@ app.post('/api/internal/account/:uuid/apply-op', requireBridgeToken, (req: Reque
           res.status(409).json({ error: '该中文昵称与现有账号的用户名或昵称冲突，请换一个' });
           return;
         }
-        const cost =
-          typeof body.costCoins === 'number' && Number.isFinite(body.costCoins)
-            ? Math.max(0, Math.round(body.costCoins))
-            : Math.max(0, Math.round(store.personalization?.nickChangeCostCoins ?? 0));
+        // Ignore caller-supplied costCoins completely; Account Center is the sole authority.
+        const cost = getEffectiveNickChangeCost();
         if (cost > 0 && acc.starCoins < cost) {
           res.status(400).json({ error: `星币不足！改名需要 ${cost} 星币，当前仅剩 ${acc.starCoins}` });
           return;
@@ -1470,8 +1498,9 @@ wss.on('connection', async (ws, req) => {
   }
 });
 
-// Periodic telemetry tick broadcast
+// Periodic telemetry tick broadcast & pending personalization sync retry
 setInterval(async () => {
+  await syncPendingPersonalizationIfNeeded();
   if (wss.clients.size === 0) return;
   const live = await bridgeFetch('/api/status');
   const status = live.ok ? { ...live.data, demoMode: false } : getDemoStatus();
