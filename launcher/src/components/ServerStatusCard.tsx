@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Plus, RefreshCw, Server, Trash2 } from 'lucide-react';
 import {
   pingServer,
@@ -12,7 +12,10 @@ interface ServerStatusCardProps {
   savedServers: SavedServer[];
   onSelectAddress: (address: string) => void;
   onUpdateSavedServers: (servers: SavedServer[]) => void;
+  onAddAndSelectServer?: (servers: SavedServer[], address: string) => void;
 }
+
+const PING_DEBOUNCE_MS = 500;
 
 export default function ServerStatusCard({
   activeAddress,
@@ -20,6 +23,7 @@ export default function ServerStatusCard({
   savedServers,
   onSelectAddress,
   onUpdateSavedServers,
+  onAddAndSelectServer,
 }: ServerStatusCardProps) {
   const effectiveAddress = (activeAddress.trim() || defaultAddress.trim());
   const [ping, setPing] = useState<ServerPingResult | null>(null);
@@ -28,16 +32,32 @@ export default function ServerStatusCard({
   const [newName, setNewName] = useState('');
   const [newAddr, setNewAddr] = useState('');
 
+  const requestSeqRef = useRef(0);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearPendingDebounce = () => {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  };
+
   const runPing = async (addr: string) => {
+    clearPendingDebounce();
     if (!addr) {
+      requestSeqRef.current += 1;
       setPing(null);
+      setPinging(false);
       return;
     }
+    const seq = ++requestSeqRef.current;
     setPinging(true);
     try {
       const res = await pingServer(addr);
+      if (seq !== requestSeqRef.current) return;
       setPing(res);
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       setPing({
         address: addr,
         online: false,
@@ -45,16 +65,31 @@ export default function ServerStatusCard({
         error: String(err),
       });
     } finally {
-      setPinging(false);
+      if (seq === requestSeqRef.current) {
+        setPinging(false);
+      }
     }
   };
 
   useEffect(() => {
-    if (effectiveAddress) {
-      runPing(effectiveAddress);
-    } else {
-      setPing(null);
+    clearPendingDebounce();
+    requestSeqRef.current += 1;
+    setPing(null);
+    setPinging(false);
+
+    if (!effectiveAddress) {
+      return;
     }
+
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
+      void runPing(effectiveAddress);
+    }, PING_DEBOUNCE_MS);
+
+    return () => {
+      clearPendingDebounce();
+      requestSeqRef.current += 1;
+    };
   }, [effectiveAddress]);
 
   const handleAddServer = () => {
@@ -63,14 +98,20 @@ export default function ServerStatusCard({
     const name = newName.trim() || addr;
     const key = addr.toLowerCase();
     const exists = savedServers.some((s) => s.address.toLowerCase() === key);
-    if (!exists) {
-      const next: SavedServer[] = [
-        ...savedServers,
-        { id: `srv-${Date.now()}`, name, address: addr },
-      ];
-      onUpdateSavedServers(next);
+    const next: SavedServer[] = exists
+      ? savedServers
+      : [
+          ...savedServers,
+          { id: `srv-${Date.now()}`, name, address: addr },
+        ];
+    if (onAddAndSelectServer) {
+      onAddAndSelectServer(next, addr);
+    } else {
+      if (!exists) {
+        onUpdateSavedServers(next);
+      }
+      onSelectAddress(addr);
     }
-    onSelectAddress(addr);
     setNewName('');
     setNewAddr('');
     setShowAdd(false);

@@ -241,11 +241,12 @@ pub fn sync_instance(
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
+    let prev_managed_set: HashSet<String> = prev_managed_extras.iter().cloned().collect();
 
     let mut extras_downloaded = Vec::new();
     let mut extras_verified = Vec::new();
     let mut extras_skipped = Vec::new();
-    let mut active_extras = HashSet::new();
+    let mut managed_extras = HashSet::new();
 
     for extra in &manifest.extras {
         if extra.target_dir != "resourcepacks" && extra.target_dir != "config" {
@@ -262,13 +263,17 @@ pub fn sync_instance(
             continue;
         }
 
-        active_extras.insert(rel_key.clone());
         let dir_path = instance_dir.join(&extra.target_dir);
         fs::create_dir_all(&dir_path)
             .map_err(|e| format!("创建 {} 目录失败: {e}", extra.target_dir))?;
         let target = dir_path.join(&extra.file_name);
 
         if !extra.overwrite_existing && target.exists() {
+            // Keep tracking only if this launcher already managed the file previously;
+            // never claim ownership of a pre-existing player local file.
+            if prev_managed_set.contains(&rel_key) {
+                managed_extras.insert(rel_key.clone());
+            }
             extras_skipped.push(rel_key);
             continue;
         }
@@ -276,6 +281,7 @@ pub fn sync_instance(
         if target.exists() {
             if let Ok(existing_hash) = sha256_file(&target) {
                 if existing_hash.eq_ignore_ascii_case(&extra.sha256) {
+                    managed_extras.insert(rel_key.clone());
                     extras_verified.push(rel_key);
                     continue;
                 }
@@ -308,6 +314,7 @@ pub fn sync_instance(
             .map_err(|e| format!("写入临时文件 {} 失败: {e}", tmp_target.display()))?;
         crate::state::replace_file_safely(&tmp_target, &target)
             .map_err(|e| format!("写入 {} 失败: {e}", target.display()))?;
+        managed_extras.insert(rel_key.clone());
         extras_downloaded.push(rel_key);
     }
 
@@ -320,7 +327,7 @@ pub fn sync_instance(
         if validate_safe_filename(fname).is_err() {
             continue;
         }
-        if !active_extras.contains(&old_rel) {
+        if !managed_extras.contains(&old_rel) {
             let old_path = instance_dir.join("resourcepacks").join(fname);
             if old_path.exists() {
                 let _ = fs::remove_file(&old_path);
@@ -329,7 +336,7 @@ pub fn sync_instance(
         }
     }
 
-    let mut managed_extras_vec: Vec<String> = active_extras.into_iter().collect();
+    let mut managed_extras_vec: Vec<String> = managed_extras.into_iter().collect();
     managed_extras_vec.sort();
     if let Ok(json) = serde_json::to_string_pretty(&managed_extras_vec) {
         let _ = fs::write(&extras_state_file, json);

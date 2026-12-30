@@ -90,26 +90,30 @@ pub fn encode_varint(value: i32, out: &mut Vec<u8>) {
     }
 }
 
-/// Decodes a Minecraft VarInt (up to 5 bytes) from `reader`.
+/// Decodes a Minecraft VarInt (up to 5 bytes) from `reader` without shift overflow.
 pub fn read_varint<R: Read>(reader: &mut R) -> Result<i32, String> {
-    let mut num_read = 0usize;
     let mut result = 0u32;
-    loop {
+    for num_read in 0..5usize {
         let mut buf = [0u8; 1];
         reader
             .read_exact(&mut buf)
             .map_err(|e| format!("读取 VarInt 失败: {e}"))?;
         let byte = buf[0];
+        if num_read == 4 {
+            if (byte & 0x80) != 0 {
+                return Err("VarInt 超过最大 5 字节限制".to_string());
+            }
+            if (byte & 0xf0) != 0 {
+                return Err("VarInt 第 5 字节超出 32 位范围".to_string());
+            }
+        }
         let value = (byte & 0x7f) as u32;
         result |= value << (7 * num_read);
-        num_read += 1;
-        if num_read > 5 {
-            return Err("VarInt 超过最大 5 字节限制".to_string());
-        }
         if (byte & 0x80) == 0 {
             return Ok(result as i32);
         }
     }
+    Err("VarInt 超过最大 5 字节限制".to_string())
 }
 
 /// Strips Minecraft `§` formatting codes (e.g. `§a`, `§l`, `§x§r§r§g§g§b§b`).

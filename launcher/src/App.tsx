@@ -230,6 +230,16 @@ export default function App() {
     }
   };
 
+  const handleAddAndSelectServer = async (next: SavedServer[], addr: string) => {
+    setSavedServers(next);
+    setServerAddress(addr);
+    try {
+      await persistCurrentSettings({ savedServers: next, serverAddress: addr });
+    } catch {
+      // ignore preview mode errors
+    }
+  };
+
   const handleLoginOrRegister = async () => {
     try {
       await persistCurrentSettings();
@@ -647,6 +657,7 @@ export default function App() {
               savedServers={savedServers}
               onSelectAddress={handleSelectServerAddress}
               onUpdateSavedServers={handleUpdateSavedServers}
+              onAddAndSelectServer={handleAddAndSelectServer}
             />
             <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
               必装/分发模组: {manifest?.mods?.length ?? 0} 个
