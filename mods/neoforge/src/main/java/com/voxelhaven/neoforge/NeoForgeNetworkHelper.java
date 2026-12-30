@@ -7,6 +7,7 @@ import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.neoforge.network.PacketDistributor;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 import net.neoforged.neoforge.network.registration.PayloadRegistrar;
@@ -64,16 +65,31 @@ public class NeoForgeNetworkHelper implements INetworkHelper {
 
     @Override
     public void sendToPlayer(ServerPlayer player, CustomPacketPayload payload) {
-        PacketDistributor.sendToPlayer(player, payload);
+        if (player.connection != null && player.connection.hasChannel(payload)) {
+            PacketDistributor.sendToPlayer(player, payload);
+        }
     }
 
     @Override
     public void sendToAllPlayers(MinecraftServer server, CustomPacketPayload payload) {
-        PacketDistributor.sendToAllPlayers(payload);
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            sendToPlayer(player, payload);
+        }
     }
 
     @Override
     public void sendToServer(CustomPacketPayload payload) {
-        PacketDistributor.sendToServer(payload);
+        if (FMLEnvironment.dist.isClient()) {
+            ClientSender.send(payload);
+        }
+    }
+
+    private static final class ClientSender {
+        private static void send(CustomPacketPayload payload) {
+            var conn = net.minecraft.client.Minecraft.getInstance().getConnection();
+            if (conn != null && conn.hasChannel(payload)) {
+                PacketDistributor.sendToServer(payload);
+            }
+        }
     }
 }

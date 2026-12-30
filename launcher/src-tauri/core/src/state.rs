@@ -19,12 +19,20 @@ impl Default for LauncherState {
     fn default() -> Self {
         Self {
             panel_url: "http://127.0.0.1:3800".to_string(),
-            loader: "fabric".to_string(),
-            memory_mb: 3072,
+            loader: "hybrid".to_string(),
+            memory_mb: 4096,
             server_address: "127.0.0.1:25565".to_string(),
             theme: "CLASSIC_OAK".to_string(),
             profile: create_offline_profile("VoxelPlayer"),
         }
+    }
+}
+
+pub fn normalize_loader(loader: &str) -> &'static str {
+    match loader.trim().to_ascii_lowercase().as_str() {
+        "fabric" => "fabric",
+        "neoforge" => "neoforge",
+        _ => "hybrid",
     }
 }
 
@@ -39,11 +47,7 @@ pub fn state_file_path() -> PathBuf {
 }
 
 pub fn default_instance_dir(loader: &str) -> PathBuf {
-    let safe_loader = if loader == "neoforge" {
-        "neoforge"
-    } else {
-        "fabric"
-    };
+    let safe_loader = normalize_loader(loader);
     voxelhaven_home_dir().join("instances").join(safe_loader)
 }
 

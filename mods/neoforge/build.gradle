@@ -12,9 +12,21 @@ neoForge {
         }
         client {
             client()
+            gameDirectory = project.file('runs/client')
         }
         server {
             server()
+            gameDirectory = project.file('runs/server')
+        }
+        hybridClient {
+            client()
+            gameDirectory = project.file('runs/hybrid-client')
+            systemProperty('connector.clean.path', project.file("build/moddev/artifacts/neoforge-${neoforge_version}.jar").absolutePath)
+        }
+        hybridServer {
+            server()
+            gameDirectory = project.file('runs/hybrid-server')
+            systemProperty('connector.clean.path', project.file("build/moddev/artifacts/neoforge-${neoforge_version}.jar").absolutePath)
         }
     }
     mods {

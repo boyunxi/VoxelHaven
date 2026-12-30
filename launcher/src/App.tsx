@@ -10,6 +10,7 @@ import {
   syncAndPrepare,
   type AuthProfile,
   type DistributionManifest,
+  type LoaderKind,
 } from './tauriApi';
 
 const THEMES = [
@@ -21,7 +22,7 @@ const THEMES = [
 
 export default function App() {
   const [panelUrl, setPanelUrl] = useState('http://127.0.0.1:3800');
-  const [loader, setLoader] = useState<'fabric' | 'neoforge'>('fabric');
+  const [loader, setLoader] = useState<LoaderKind>('hybrid');
   const [theme, setTheme] = useState('CLASSIC_OAK');
   const [memoryMb, setMemoryMb] = useState(3072);
   const [serverAddress, setServerAddress] = useState('127.0.0.1:25565');
@@ -137,17 +138,19 @@ export default function App() {
         </div>
 
         {/* Loader switch */}
-        <div className="grid grid-cols-2 gap-3">
-          {(['fabric', 'neoforge'] as const).map((ldr) => (
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          {([
+            { id: 'hybrid', title: 'HYBRID 1.21.1', desc: 'NeoForge + Fabric 同装混跑 · 推荐' },
+            { id: 'neoforge', title: 'NEOFORGE 1.21.1', desc: '纯 NeoForge 原生生态' },
+            { id: 'fabric', title: 'FABRIC 1.21.1', desc: '纯 Fabric 轻量极速' },
+          ] as const).map((ldr) => (
             <button
-              key={ldr}
-              onClick={() => setLoader(ldr)}
-              className={`p-3 text-left ${loader === ldr ? 'pixel-btn-accent' : 'pixel-btn'}`}
+              key={ldr.id}
+              onClick={() => setLoader(ldr.id)}
+              className={`p-3 text-left ${loader === ldr.id ? 'pixel-btn-accent' : 'pixel-btn'}`}
             >
-              <div className="text-sm font-bold uppercase">{ldr} 1.21.1</div>
-              <div className="text-xs opacity-80">
-                {ldr === 'fabric' ? '轻量极速 · 推荐日常联机' : '高兼容生态 · 重型扩展'}
-              </div>
+              <div className="text-sm font-bold">{ldr.title}</div>
+              <div className="text-[11px] opacity-85 mt-0.5">{ldr.desc}</div>
             </button>
           ))}
         </div>
@@ -227,8 +230,24 @@ export default function App() {
               className="w-full px-2.5 py-1.5 text-xs bg-black/30 border border-black outline-none"
             />
             <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
-              远端清单模组数: {manifest?.mods?.length ?? 0} 个 · 版本 v{manifest?.manifestVersion ?? '1.0.0'}
+              远端清单模组数: {manifest?.mods?.length ?? 0} 个 · 版本 v{manifest?.manifestVersion ?? '1.1.0'}
             </div>
+            {manifest?.mods && manifest.mods.length > 0 && (
+              <div className="flex flex-wrap gap-1 pt-1">
+                {manifest.mods.slice(0, 6).map((m) => (
+                  <span
+                    key={m.id}
+                    className="text-[10px] px-1.5 py-0.5 border border-black bg-black/35 font-mono"
+                    title={m.fileName}
+                  >
+                    {m.modLoader === 'hybrid-core'
+                      ? 'CORE'
+                      : (m.modLoader || 'MOD').toUpperCase()}
+                    : {m.id}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
@@ -240,7 +259,7 @@ export default function App() {
             className="sm:col-span-2 pixel-btn-accent py-3 text-sm flex items-center justify-center gap-2"
           >
             {syncing ? <RefreshCw className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-            {syncing ? 'Rust 核心校验同步中...' : `同步 ${loader.toUpperCase()} 1.21.1 模组并生成启动指令`}
+            {syncing ? 'Rust 核心校验同步中...' : `同步 ${loader.toUpperCase()} 1.21.1 模组并预览启动指令`}
           </button>
           <button
             onClick={handleLaunch}

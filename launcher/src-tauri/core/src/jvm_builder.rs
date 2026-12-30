@@ -26,7 +26,10 @@ pub struct BuiltLaunchCommand {
     pub instance_dir: String,
 }
 
+/// Builds a preview/template JVM launch command for the selected loader.
+/// Full Mojang + NeoForge/Fabric classpath & version-profile bootstrapping is tracked for PR #2.
 pub fn build_launch_command(spec: LaunchSpec<'_>) -> BuiltLaunchCommand {
+    let loader = crate::state::normalize_loader(spec.loader);
     let java = spec.java_executable.unwrap_or("java").to_string();
     let max_mem = spec.memory_mb.max(1024);
     let min_mem = max_mem.min(1024).max(512);
@@ -58,7 +61,7 @@ pub fn build_launch_command(spec: LaunchSpec<'_>) -> BuiltLaunchCommand {
         }
     }
 
-    let main_class = if spec.loader == "neoforge" {
+    let main_class = if loader == "neoforge" || loader == "hybrid" {
         "cpw.mods.bootstraplauncher.BootstrapLauncher"
     } else {
         "net.fabricmc.loader.impl.launch.knot.KnotClient"
@@ -70,7 +73,7 @@ pub fn build_launch_command(spec: LaunchSpec<'_>) -> BuiltLaunchCommand {
         "--username".to_string(),
         spec.profile.username.clone(),
         "--version".to_string(),
-        format!("VoxelHaven-{}-{}", spec.loader, spec.minecraft_version),
+        format!("VoxelHaven-{loader}-{}", spec.minecraft_version),
         "--gameDir".to_string(),
         spec.instance_dir.to_string_lossy().to_string(),
         "--assetsDir".to_string(),

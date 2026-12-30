@@ -24,4 +24,5 @@ plugins {
 rootProject.name = 'voxelhaven-mods'
 include('common')
 include('fabric')
+include('fabric-probe')
 include('neoforge')
