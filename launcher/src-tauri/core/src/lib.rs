@@ -509,7 +509,7 @@ mod tests {
     #[test]
     fn panel_origin_mismatch_blocks_token_leak_and_clears_stale_session() {
         use super::state::{apply_state_patch, LauncherState, LauncherStatePatch};
-        use super::yggdrasil::{ensure_profile_matches_panel, origins_match};
+        use super::yggdrasil::{ensure_profile_matches_panel, origins_match, AuthProfile};
 
         assert!(origins_match(
             "http://127.0.0.1:3800",
@@ -528,11 +528,17 @@ mod tests {
             "http://evil.example:3800/api/yggdrasil"
         ));
 
-        let mut state = LauncherState::default();
-        state.panel_url = "http://127.0.0.1:3800".to_string();
-        state.profile.mode = "yggdrasil".to_string();
-        state.profile.access_token = "secret-token-A".to_string();
-        state.profile.yggdrasil_url = Some("http://127.0.0.1:3800/api/yggdrasil".to_string());
+        let base = LauncherState::default();
+        let mut state = LauncherState {
+            panel_url: "http://127.0.0.1:3800".to_string(),
+            profile: AuthProfile {
+                mode: "yggdrasil".to_string(),
+                access_token: "secret-token-A".to_string(),
+                yggdrasil_url: Some("http://127.0.0.1:3800/api/yggdrasil".to_string()),
+                ..base.profile
+            },
+            ..base
+        };
 
         assert!(ensure_profile_matches_panel("http://127.0.0.1:3800", &state.profile).is_ok());
         assert!(ensure_profile_matches_panel("http://127.0.0.1:3900", &state.profile).is_err());
