@@ -256,7 +256,7 @@ pub fn ensure_authlib_injector(
         }
         fs::write(&tmp_path, &bytes)
             .map_err(|e| format!("写入临时文件 {} 失败: {e}", tmp_path.display()))?;
-        fs::rename(&tmp_path, &jar_path)
+        crate::state::replace_file_safely(&tmp_path, &jar_path)
             .map_err(|e| format!("落盘 authlib-injector.jar 失败: {e}"))?;
 
         let info = AuthlibCacheInfo {

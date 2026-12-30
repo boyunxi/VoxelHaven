@@ -336,4 +336,110 @@ mod tests {
         assert!(validate_safe_filename("..").is_err());
         assert!(validate_safe_filename("").is_err());
     }
+
+    #[test]
+    fn state_patch_clears_and_preserves_java_path_across_save_reload() {
+        use super::state::{
+            apply_state_patch, load_state_from, save_state_to, LauncherState, LauncherStatePatch,
+        };
+        let dir = std::env::temp_dir().join(format!("vh-state-patch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_file = dir.join("launcher-state.json");
+
+        let mut state = LauncherState::default();
+        let set_patch: LauncherStatePatch =
+            serde_json::from_str(r#"{"javaPath":"/opt/jdk21/bin/java"}"#).unwrap();
+        apply_state_patch(&mut state, set_patch);
+        save_state_to(&state_file, &state).unwrap();
+
+        let mut reloaded = load_state_from(&state_file);
+        assert_eq!(reloaded.java_path.as_deref(), Some("/opt/jdk21/bin/java"));
+
+        // Omitting javaPath must preserve the existing override.
+        let omitted_patch: LauncherStatePatch = serde_json::from_str(r#"{"memoryMb":6144}"#).unwrap();
+        assert_eq!(omitted_patch.java_path, None);
+        apply_state_patch(&mut reloaded, omitted_patch);
+        save_state_to(&state_file, &reloaded).unwrap();
+        let reloaded_again = load_state_from(&state_file);
+        assert_eq!(reloaded_again.memory_mb, 6144);
+        assert_eq!(
+            reloaded_again.java_path.as_deref(),
+            Some("/opt/jdk21/bin/java")
+        );
+
+        // Explicit null must clear the saved override.
+        let clear_patch: LauncherStatePatch = serde_json::from_str(r#"{"javaPath":null}"#).unwrap();
+        assert_eq!(clear_patch.java_path, Some(None));
+        let mut to_clear = reloaded_again;
+        apply_state_patch(&mut to_clear, clear_patch);
+        save_state_to(&state_file, &to_clear).unwrap();
+        let cleared = load_state_from(&state_file);
+        assert_eq!(cleared.java_path, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn display_command_quotes_empty_spaces_and_dollar_signs() {
+        use super::jvm_builder::{quote_posix_arg, quote_windows_arg};
+        assert_eq!(quote_posix_arg(""), "''");
+        assert_eq!(quote_posix_arg("hello world"), "'hello world'");
+        assert_eq!(quote_posix_arg("$HOME/test"), "'$HOME/test'");
+        assert_eq!(quote_posix_arg("a'b"), "'a'\\''b'");
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(quote_windows_arg("hello world"), "\"hello world\"");
+        assert_eq!(quote_windows_arg("a\"b\\"), "\"a\\\"b\\\\\"");
+
+        let profile = create_offline_profile("User $1");
+        let cmd = build_launch_command(LaunchSpec {
+            loader: "fabric",
+            minecraft_version: "1.21.1",
+            instance_dir: Path::new("/tmp/vh space/$dir"),
+            java_executable: Some("/opt/my java/bin/java"),
+            authlib_injector_jar: None,
+            memory_mb: 2048,
+            server_address: None,
+            profile: &profile,
+            prepared_runtime: None,
+        });
+        assert!(!cmd.args.iter().any(|a| a.is_empty()));
+        assert!(cmd.display_command.contains("'/opt/my java/bin/java'"));
+        assert!(cmd.display_command.contains("'User $1'"));
+        assert!(cmd.display_command.contains("'/tmp/vh space/$dir'"));
+    }
+
+    #[test]
+    fn replace_file_via_backup_overwrites_corrupted_existing_file() {
+        use super::state::replace_file_via_backup;
+        let dir = std::env::temp_dir().join(format!("vh-replace-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dest = dir.join("lib.jar");
+        let tmp = dir.join(".lib.jar.tmp");
+        std::fs::write(&dest, b"corrupted").unwrap();
+        std::fs::write(&tmp, b"valid-new-bytes").unwrap();
+
+        replace_file_via_backup(&tmp, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"valid-new-bytes");
+        assert!(!tmp.exists());
+        assert!(!dir.join(".lib.jar.bak.tmp").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_hex_digest_validates_neoforge_checksums() {
+        use super::runtime::parse_hex_digest;
+        let valid_sha256 = "055ACC0E97AB089923F47359A3D1395E11A5E571FE152ACE0AF1F27745D3696C  installer.jar\n";
+        assert_eq!(
+            parse_hex_digest(valid_sha256, 64).as_deref(),
+            Some("055acc0e97ab089923f47359a3d1395e11a5e571fe152ace0af1f27745d3696c")
+        );
+        let valid_sha1 = "39b3e7c8218de489a460a7a2bd9f0709aa3146cf";
+        assert_eq!(parse_hex_digest(valid_sha1, 40).as_deref(), Some(valid_sha1));
+        assert!(parse_hex_digest("<html>404</html>", 64).is_none());
+        assert!(parse_hex_digest("zzzb3e7c8218de489a460a7a2bd9f0709aa3146cf", 40).is_none());
+        assert!(parse_hex_digest("abcd", 64).is_none());
+    }
 }

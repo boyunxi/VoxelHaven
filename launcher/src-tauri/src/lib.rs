@@ -2,6 +2,7 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::process::Child;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
@@ -16,7 +17,8 @@ use voxelhaven_launcher_core::runtime::{
     prepare_runtime, BootstrapProgress, PreparedRuntime, RuntimePrepareOptions,
 };
 use voxelhaven_launcher_core::state::{
-    default_instance_dir, default_runtime_dir, load_state, save_state, LauncherState,
+    apply_state_patch, default_instance_dir, default_runtime_dir, load_state, save_state,
+    LauncherState, LauncherStatePatch,
 };
 use voxelhaven_launcher_core::yggdrasil::{create_offline_profile, login_yggdrasil, AuthProfile};
 
@@ -25,6 +27,7 @@ const MAX_LOG_LINES: usize = 800;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameLogEvent {
+    pub id: u64,
     pub timestamp: String,
     pub stream: String, // "stdout" | "stderr" | "system"
     pub level: String,  // "INFO" | "WARN" | "ERROR" | "SYSTEM"
@@ -99,23 +102,27 @@ struct RunningGame {
     child: Child,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct AppProcessState {
     running: Arc<Mutex<Option<RunningGame>>>,
     logs: Arc<Mutex<VecDeque<GameLogEvent>>>,
     last_state: Arc<Mutex<Option<GameStateEvent>>>,
+    next_log_id: Arc<AtomicU64>,
+}
+
+impl Default for AppProcessState {
+    fn default() -> Self {
+        Self {
+            running: Arc::new(Mutex::new(None)),
+            logs: Arc::new(Mutex::new(VecDeque::new())),
+            last_state: Arc::new(Mutex::new(None)),
+            next_log_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
 }
 
 fn now_hms() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let h = (secs / 3600) % 24;
-    let m = (secs / 60) % 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
+    chrono::Local::now().format("%H:%M:%S").to_string()
 }
 
 fn classify_log_level(stream: &str, line: &str) -> String {
@@ -137,7 +144,9 @@ fn classify_log_level(stream: &str, line: &str) -> String {
 }
 
 fn push_and_emit_log(app: &AppHandle, proc_state: &AppProcessState, stream: &str, line: String) {
+    let id = proc_state.next_log_id.fetch_add(1, Ordering::Relaxed);
     let evt = GameLogEvent {
+        id,
         timestamp: now_hms(),
         stream: stream.to_string(),
         level: classify_log_level(stream, &line),
@@ -247,49 +256,9 @@ fn get_launcher_state() -> LauncherState {
 }
 
 #[tauri::command]
-fn save_launcher_state(
-    panel_url: Option<String>,
-    loader: Option<String>,
-    memory_mb: Option<u32>,
-    server_address: Option<String>,
-    theme: Option<String>,
-    java_path: Option<Option<String>>,
-    auto_connect: Option<bool>,
-) -> Result<LauncherState, String> {
+fn save_launcher_state(patch: LauncherStatePatch) -> Result<LauncherState, String> {
     let mut state = load_state();
-    if let Some(u) = panel_url {
-        let trimmed = u.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
-            state.panel_url = trimmed.to_string();
-        }
-    }
-    if let Some(l) = loader {
-        if l == "hybrid" || l == "fabric" || l == "neoforge" {
-            state.loader = l;
-        }
-    }
-    if let Some(m) = memory_mb {
-        state.memory_mb = m.clamp(1024, 16384);
-    }
-    if let Some(a) = server_address {
-        state.server_address = a.trim().to_string();
-    }
-    if let Some(t) = theme {
-        state.theme = t;
-    }
-    if let Some(jp) = java_path {
-        state.java_path = jp.and_then(|s| {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        });
-    }
-    if let Some(ac) = auto_connect {
-        state.auto_connect = ac;
-    }
+    apply_state_patch(&mut state, patch);
     save_state(&state)?;
     Ok(state.redacted())
 }

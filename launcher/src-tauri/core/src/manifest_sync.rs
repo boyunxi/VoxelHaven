@@ -172,7 +172,11 @@ pub fn sync_instance(
                 mod_item.file_name, mod_item.sha256, got_hash
             ));
         }
-        fs::write(&target, &bytes).map_err(|e| format!("写入 {} 失败: {e}", target.display()))?;
+        let tmp_target = mods_dir.join(format!(".{}.tmp", mod_item.file_name));
+        fs::write(&tmp_target, &bytes)
+            .map_err(|e| format!("写入临时文件 {} 失败: {e}", tmp_target.display()))?;
+        crate::state::replace_file_safely(&tmp_target, &target)
+            .map_err(|e| format!("写入 {} 失败: {e}", target.display()))?;
         downloaded.push(mod_item.file_name.clone());
     }
 

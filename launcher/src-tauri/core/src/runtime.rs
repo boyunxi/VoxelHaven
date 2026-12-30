@@ -15,7 +15,10 @@ use crate::manifest_sync::sha256_file;
 use crate::state::normalize_loader;
 
 pub const DEFAULT_NEOFORGE_VERSION: &str = "21.1.269";
+pub const DEFAULT_NEOFORGE_INSTALLER_SHA256: &str =
+    "055acc0e97ab089923f47359a3d1395e11a5e571fe152ace0af1f27745d3696c";
 pub const DEFAULT_FABRIC_VERSION: &str = "0.20.1";
+static TMP_FILE_COUNTER: AtomicUsize = AtomicUsize::new(1);
 const MOJANG_MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const MOJANG_RESOURCES_BASE: &str = "https://resources.download.minecraft.net";
 const FABRIC_META_BASE: &str = "https://meta.fabricmc.net/v2/versions/loader";
@@ -241,8 +244,8 @@ pub fn rules_allow_os(rules: &[Rule], os_name: &str, os_arch: &str) -> bool {
                 let name_ok = os
                     .name
                     .as_deref()
-                    .map_or(true, |n| n.eq_ignore_ascii_case(os_name));
-                let arch_ok = os.arch.as_deref().map_or(true, |a| {
+                    .is_none_or(|n| n.eq_ignore_ascii_case(os_name));
+                let arch_ok = os.arch.as_deref().is_none_or(|a| {
                     let lower = a.to_ascii_lowercase();
                     if lower == "x86" {
                         os_arch == "x86"
@@ -304,7 +307,7 @@ pub fn maven_dedup_key(coord: &str) -> String {
 
 fn extract_version_token(hint: &str) -> Option<String> {
     for raw in hint.split(|c: char| c.is_whitespace() || c == '+' || c == ',' || c == ')') {
-        let tok = raw.trim_start_matches(|c: char| c == 'v' || c == '(');
+        let tok = raw.trim_start_matches(['v', '(']);
         if tok.contains('.')
             && tok.chars().next().is_some_and(|c| c.is_ascii_digit())
             && tok
@@ -406,12 +409,12 @@ fn download_file_verified(
         fs::create_dir_all(parent)
             .map_err(|e| format!("创建目录 {} 失败: {e}", parent.display()))?;
     }
-    let tmp = dest.with_extension(format!(
-        "{}.tmp",
-        dest.extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("part")
-    ));
+    let fname = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_file_name(format!(".{fname}.{seq}.tmp"));
 
     let mut last_err = String::new();
     for attempt in 1..=3u32 {
@@ -439,8 +442,7 @@ fn download_file_verified(
                     }
                     fs::write(&tmp, &bytes)
                         .map_err(|e| format!("写入临时文件 {} 失败: {e}", tmp.display()))?;
-                    fs::rename(&tmp, dest)
-                        .map_err(|e| format!("落盘文件 {} 失败: {e}", dest.display()))?;
+                    crate::state::replace_file_safely(&tmp, dest)?;
                     return Ok(true);
                 }
                 Err(e) => {
@@ -864,6 +866,51 @@ fn neoforge_is_installed(runtime_dir: &Path, nf_version: &str) -> bool {
     json_path.is_file() && client_jar.is_file()
 }
 
+/// Extracts and validates a lowercase hex digest of exact length (e.g. 64 for SHA-256, 40 for SHA-1).
+pub fn parse_hex_digest(raw: &str, expected_len: usize) -> Option<String> {
+    let token = raw.split_whitespace().next()?.trim().to_ascii_lowercase();
+    if token.len() == expected_len && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+/// Resolves the expected `(sha1, sha256)` checksum for a NeoForge installer JAR.
+/// Uses the pinned SHA-256 for the default version and fetches Maven sidecars for custom versions.
+pub fn resolve_neoforge_installer_checksum(
+    client: &Client,
+    nf_version: &str,
+    installer_url: &str,
+) -> Result<(Option<String>, Option<String>), String> {
+    if nf_version == DEFAULT_NEOFORGE_VERSION {
+        return Ok((None, Some(DEFAULT_NEOFORGE_INSTALLER_SHA256.to_string())));
+    }
+    let sha256_url = format!("{installer_url}.sha256");
+    if let Ok(resp) = client.get(&sha256_url).send() {
+        if resp.status().is_success() {
+            if let Ok(text) = resp.text() {
+                if let Some(digest) = parse_hex_digest(&text, 64) {
+                    return Ok((None, Some(digest)));
+                }
+            }
+        }
+    }
+    let sha1_url = format!("{installer_url}.sha1");
+    if let Ok(resp) = client.get(&sha1_url).send() {
+        if resp.status().is_success() {
+            if let Ok(text) = resp.text() {
+                if let Some(digest) = parse_hex_digest(&text, 40) {
+                    return Ok((Some(digest), None));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "无法获取 NeoForge {nf_version} Installer 的有效校验和（{sha256_url} / {sha1_url}），已拒绝执行未校验安装器"
+    ))
+}
+
 fn ensure_neoforge_profile(
     client: &Client,
     runtime_dir: &Path,
@@ -882,26 +929,40 @@ fn ensure_neoforge_profile(
         fs::create_dir_all(&installer_dir)
             .map_err(|e| format!("创建 installers 目录失败: {e}"))?;
         let installer_jar = installer_dir.join(format!("neoforge-{nf_version}-installer.jar"));
+        let url = format!("{NEOFORGE_MAVEN_BASE}/{nf_version}/neoforge-{nf_version}-installer.jar");
+        let (expected_sha1, expected_sha256) =
+            resolve_neoforge_installer_checksum(client, nf_version, &url)?;
 
-        if !installer_jar.is_file() || !has_zip_magic_file(&installer_jar) {
-            let url = format!("{NEOFORGE_MAVEN_BASE}/{nf_version}/neoforge-{nf_version}-installer.jar");
-            emit(
-                on_progress,
-                "loader",
-                format!("正在下载 NeoForge {nf_version} Installer..."),
-                0,
-                1,
-                70.0,
-            );
-            download_file_verified(
-                client,
-                &url,
+        emit(
+            on_progress,
+            "loader",
+            format!("正在校验/下载 NeoForge {nf_version} Installer..."),
+            0,
+            1,
+            70.0,
+        );
+        download_file_verified(
+            client,
+            &url,
+            &installer_jar,
+            expected_sha1.as_deref(),
+            expected_sha256.as_deref(),
+            None,
+            &format!("neoforge-{nf_version}-installer.jar"),
+        )?;
+
+        if !has_zip_magic_file(&installer_jar)
+            || !verify_file_hashes(
                 &installer_jar,
+                expected_sha1.as_deref(),
+                expected_sha256.as_deref(),
                 None,
-                None,
-                None,
-                &format!("neoforge-{nf_version}-installer.jar"),
-            )?;
+            )
+        {
+            return Err(format!(
+                "NeoForge {nf_version} Installer 校验失败，已拒绝执行: {}",
+                installer_jar.display()
+            ));
         }
 
         // NeoForge --installClient requires launcher_profiles.json to exist in the target dir.
@@ -1159,21 +1220,38 @@ fn build_merged_classpath(
     Ok(cp)
 }
 
-fn finalize_prepared_runtime(
-    loader: &str,
-    mc_version: &str,
-    runtime_dir: &Path,
-    java_executable: &str,
-    vanilla: &VersionProfileJson,
-    vanilla_jar: &Path,
-    child: &VersionProfileJson,
+struct FinalizeRuntimeParams<'a> {
+    loader: &'a str,
+    mc_version: &'a str,
+    runtime_dir: &'a Path,
+    java_executable: &'a str,
+    vanilla: &'a VersionProfileJson,
+    vanilla_jar: &'a Path,
+    child: &'a VersionProfileJson,
     authlib_jar: Option<String>,
     authlib_version: Option<String>,
     authlib_cached: bool,
     assets_total: usize,
     assets_downloaded: usize,
     libraries_downloaded: usize,
-) -> Result<PreparedRuntime, String> {
+}
+
+fn finalize_prepared_runtime(params: FinalizeRuntimeParams<'_>) -> Result<PreparedRuntime, String> {
+    let FinalizeRuntimeParams {
+        loader,
+        mc_version,
+        runtime_dir,
+        java_executable,
+        vanilla,
+        vanilla_jar,
+        child,
+        authlib_jar,
+        authlib_version,
+        authlib_cached,
+        assets_total,
+        assets_downloaded,
+        libraries_downloaded,
+    } = params;
     let libraries_dir = runtime_dir.join("libraries");
     let assets_dir = runtime_dir.join("assets");
     let asset_index_id = vanilla
@@ -1322,21 +1400,21 @@ pub fn prepare_runtime(
         authlib_cached = true;
     }
 
-    let prepared = finalize_prepared_runtime(
+    let prepared = finalize_prepared_runtime(FinalizeRuntimeParams {
         loader,
-        opts.minecraft_version,
+        mc_version: opts.minecraft_version,
         runtime_dir,
-        opts.java_executable,
-        &vanilla,
-        &vanilla_jar,
-        &child,
+        java_executable: opts.java_executable,
+        vanilla: &vanilla,
+        vanilla_jar: &vanilla_jar,
+        child: &child,
         authlib_jar,
         authlib_version,
         authlib_cached,
         assets_total,
         assets_downloaded,
-        libs_downloaded,
-    )?;
+        libraries_downloaded: libs_downloaded,
+    })?;
 
     emit(
         on_progress,
@@ -1392,20 +1470,20 @@ pub fn load_prepared_runtime_if_ready(
         serde_json::from_str(&fs::read_to_string(&child_json_path).ok()?).ok()?;
 
     let cached_authlib = crate::authlib::inspect_cached_authlib(runtime_dir);
-    finalize_prepared_runtime(
-        norm,
+    finalize_prepared_runtime(FinalizeRuntimeParams {
+        loader: norm,
         mc_version,
         runtime_dir,
         java_executable,
-        &vanilla,
-        &vanilla_jar,
-        &child,
-        cached_authlib.as_ref().map(|a| a.jar_path.clone()),
-        cached_authlib.as_ref().map(|a| a.version.clone()),
-        cached_authlib.is_some(),
-        0,
-        0,
-        0,
-    )
+        vanilla: &vanilla,
+        vanilla_jar: &vanilla_jar,
+        child: &child,
+        authlib_jar: cached_authlib.as_ref().map(|a| a.jar_path.clone()),
+        authlib_version: cached_authlib.as_ref().map(|a| a.version.clone()),
+        authlib_cached: cached_authlib.is_some(),
+        assets_total: 0,
+        assets_downloaded: 0,
+        libraries_downloaded: 0,
+    })
     .ok()
 }

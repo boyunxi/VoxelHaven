@@ -32,14 +32,66 @@ pub struct BuiltLaunchCommand {
     pub runtime_ready: bool,
 }
 
+/// Quotes an argument safely for POSIX shells (`sh`/`bash`/`zsh`), preserving empty strings and metacharacters.
+pub fn quote_posix_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_string();
+    }
+    if arg.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '.' | '_' | '-' | '/' | ':' | '=' | '@' | '+' | ',')
+    }) {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+/// Quotes an argument safely for Windows command lines (`cmd`/CreateProcess).
+pub fn quote_windows_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    if arg.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '.' | '_' | '-' | '/' | '\\' | ':' | '=' | '@' | '+' | ',')
+    }) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            out.push(ch);
+            backslashes = 0;
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 fn format_display_command(java: &str, args: &[String]) -> String {
     std::iter::once(java)
         .chain(args.iter().map(String::as_str))
         .map(|a| {
-            if a.contains(' ') {
-                format!("\"{a}\"")
+            if cfg!(windows) {
+                quote_windows_arg(a)
             } else {
-                a.to_string()
+                quote_posix_arg(a)
             }
         })
         .collect::<Vec<_>>()
@@ -65,7 +117,7 @@ fn expand_runtime_arg(
 pub fn build_launch_command(spec: LaunchSpec<'_>) -> BuiltLaunchCommand {
     let loader = crate::state::normalize_loader(spec.loader);
     let max_mem = spec.memory_mb.max(1024);
-    let min_mem = max_mem.min(1024).max(512);
+    let min_mem = max_mem.clamp(512, 1024);
 
     let mut args = vec![
         format!("-Xms{min_mem}M"),
@@ -144,10 +196,6 @@ pub fn build_launch_command(spec: LaunchSpec<'_>) -> BuiltLaunchCommand {
             } else {
                 "0".to_string()
             },
-            "--clientId".to_string(),
-            String::new(),
-            "--xuid".to_string(),
-            String::new(),
             "--userType".to_string(),
             if spec.profile.mode == "yggdrasil" {
                 "mojang".to_string()

@@ -6,8 +6,49 @@ use voxelhaven_launcher_core::manifest_sync::{fetch_manifest, sync_instance};
 use voxelhaven_launcher_core::runtime::{
     load_prepared_runtime_if_ready, prepare_runtime, BootstrapProgress, RuntimePrepareOptions,
 };
-use voxelhaven_launcher_core::state::{default_instance_dir, default_runtime_dir};
+use voxelhaven_launcher_core::state::{default_instance_dir, default_runtime_dir, load_state};
 use voxelhaven_launcher_core::yggdrasil::{create_offline_profile, login_yggdrasil, AuthProfile};
+
+fn is_real_yggdrasil_token(token: &str) -> bool {
+    let t = token.trim();
+    !t.is_empty() && t != "0" && t != "***SET***" && t != "dry-run-token" && t != "***REDACTED***"
+}
+
+fn resolve_launch_profile(
+    mode: &str,
+    do_exec: bool,
+    panel_url: &str,
+    user_arg: Option<&str>,
+    pass_arg: Option<&str>,
+    saved_profile: Option<&AuthProfile>,
+) -> Result<AuthProfile, String> {
+    let user = user_arg.unwrap_or("SteveAdmin");
+    if mode != "yggdrasil" {
+        return Ok(create_offline_profile(user));
+    }
+    if !do_exec {
+        return Ok(AuthProfile {
+            mode: "yggdrasil".to_string(),
+            username: user.to_string(),
+            uuid: "9b2f5a107c4e4b3a8e21102030405060".to_string(),
+            access_token: "dry-run-token".to_string(),
+            yggdrasil_url: Some(format!("{}/api/yggdrasil", panel_url.trim_end_matches('/'))),
+        });
+    }
+    if let Some(pass) = pass_arg.filter(|p| !p.is_empty()) {
+        return login_yggdrasil(panel_url, user, pass);
+    }
+    if let Some(saved) = saved_profile {
+        let user_matches = user_arg.is_none_or(|u| saved.username == u);
+        if saved.mode == "yggdrasil" && user_matches && is_real_yggdrasil_token(&saved.access_token)
+        {
+            return Ok(saved.clone());
+        }
+    }
+    Err(
+        "Yggdrasil 模式下使用 --exec 必须提供 --pass <密码> 进行真实登录，或先在启动器中保存有效的外置登录会话；若仅需预览启动参数请移除 --exec".to_string(),
+    )
+}
 
 fn get_arg(args: &[String], flag: &str) -> Option<String> {
     args.iter()
@@ -96,7 +137,8 @@ fn main() {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             }
             "launch" => {
-                let user = get_arg(&args, "--user").unwrap_or_else(|| "SteveAdmin".to_string());
+                let user_arg = get_arg(&args, "--user");
+                let pass_arg = get_arg(&args, "--pass");
                 let mem: u32 = get_arg(&args, "--memory")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(4096);
@@ -105,20 +147,19 @@ fn main() {
                 let do_exec = has_flag(&args, "--exec");
                 let skip_assets = has_flag(&args, "--skip-assets");
 
-                let profile = if mode == "yggdrasil" {
-                    AuthProfile {
-                        mode: "yggdrasil".to_string(),
-                        username: user,
-                        uuid: "9b2f5a107c4e4b3a8e21102030405060".to_string(),
-                        access_token: "dry-run-token".to_string(),
-                        yggdrasil_url: Some(format!(
-                            "{}/api/yggdrasil",
-                            panel_url.trim_end_matches('/')
-                        )),
-                    }
+                let saved_profile = if do_exec && mode == "yggdrasil" && pass_arg.is_none() {
+                    Some(load_state().profile)
                 } else {
-                    create_offline_profile(&user)
+                    None
                 };
+                let profile = resolve_launch_profile(
+                    &mode,
+                    do_exec,
+                    &panel_url,
+                    user_arg.as_deref(),
+                    pass_arg.as_deref(),
+                    saved_profile.as_ref(),
+                )?;
 
                 let java_path = resolve_java_executable(custom_java.as_deref())
                     .ok()
@@ -205,5 +246,67 @@ fn main() {
     if let Err(err) = res {
         eprintln!("[Error] {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_rejects_yggdrasil_exec_without_real_credentials() {
+        let fake_saved = AuthProfile {
+            mode: "yggdrasil".to_string(),
+            username: "SteveAdmin".to_string(),
+            uuid: "9b2f5a107c4e4b3a8e21102030405060".to_string(),
+            access_token: "dry-run-token".to_string(),
+            yggdrasil_url: Some("http://127.0.0.1:3800/api/yggdrasil".to_string()),
+        };
+        assert!(resolve_launch_profile(
+            "yggdrasil",
+            true,
+            "http://127.0.0.1:3800",
+            Some("SteveAdmin"),
+            None,
+            None,
+        )
+        .is_err());
+        assert!(resolve_launch_profile(
+            "yggdrasil",
+            true,
+            "http://127.0.0.1:3800",
+            Some("SteveAdmin"),
+            None,
+            Some(&fake_saved),
+        )
+        .is_err());
+
+        // Dry-run preview continues to work without credentials.
+        let dry = resolve_launch_profile(
+            "yggdrasil",
+            false,
+            "http://127.0.0.1:3800",
+            Some("SteveAdmin"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dry.mode, "yggdrasil");
+
+        // Real saved Yggdrasil session is accepted when username matches.
+        let real_saved = AuthProfile {
+            access_token: "real-session-token-abc".to_string(),
+            ..fake_saved
+        };
+        let resolved = resolve_launch_profile(
+            "yggdrasil",
+            true,
+            "http://127.0.0.1:3800",
+            Some("SteveAdmin"),
+            None,
+            Some(&real_saved),
+        )
+        .unwrap();
+        assert_eq!(resolved.access_token, "real-session-token-abc");
     }
 }
