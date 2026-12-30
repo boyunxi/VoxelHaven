@@ -4,6 +4,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -37,6 +38,9 @@ public final class CoalescingSnapshotWriter {
     private boolean drainScheduled;
     private boolean retryScheduled;
     private int retryAttempt;
+    private ScheduledFuture<?> retryFuture;
+    private boolean closed;
+    private long generation;
 
     public CoalescingSnapshotWriter(
             SnapshotWriter snapshotWriter,
@@ -57,11 +61,15 @@ public final class CoalescingSnapshotWriter {
 
     /**
      * Stores the latest snapshot in the single pending slot (older un-written snapshots are
-     * dropped) and schedules the drain loop if it is not already active.
+     * dropped) and schedules the drain loop if it is not already active. Publishing after
+     * {@link #flushFinal(String, long)} is ignored so an obsolete owner can never write again.
      */
     public void publish(String snapshot) {
         boolean scheduleDrain;
         synchronized (this) {
+            if (closed) {
+                return;
+            }
             pendingSnapshot = snapshot;
             scheduleDrain = !drainScheduled;
             if (scheduleDrain) {
@@ -95,13 +103,15 @@ public final class CoalescingSnapshotWriter {
             boolean scheduleRetry = false;
             long delayMs = 0;
             int attempt = 0;
+            long retryGeneration = 0;
             synchronized (this) {
                 drainScheduled = false;
                 pendingSnapshot = null;
-                if (!retryScheduled) {
+                if (!closed && !retryScheduled) {
                     retryScheduled = true;
                     retryAttempt++;
                     attempt = retryAttempt;
+                    retryGeneration = generation;
                     long backoff = initialRetryDelayMs << Math.min(retryAttempt - 1, 20);
                     delayMs = Math.min(maxRetryDelayMs, backoff);
                     scheduleRetry = true;
@@ -112,38 +122,58 @@ public final class CoalescingSnapshotWriter {
                         "Snapshot write failed (attempt " + attempt + "), retrying in " + delayMs + "ms",
                         failure
                 );
-                scheduleRetryTrigger(delayMs, failure);
+                scheduleRetryTrigger(delayMs, failure, retryGeneration);
             }
             return;
         }
     }
 
-    private void scheduleRetryTrigger(long delayMs, Exception failure) {
+    private void scheduleRetryTrigger(long delayMs, Exception failure, long expectedGeneration) {
         final long delay = delayMs;
         try {
-            retryScheduler.schedule(() -> {
+            ScheduledFuture<?> future = retryScheduler.schedule(() -> {
                 synchronized (CoalescingSnapshotWriter.this) {
+                    if (closed || generation != expectedGeneration) {
+                        return;
+                    }
                     retryScheduled = false;
+                    retryFuture = null;
                 }
                 retryTrigger.run();
             }, delay, TimeUnit.MILLISECONDS);
+            synchronized (this) {
+                if (closed || generation != expectedGeneration) {
+                    future.cancel(false);
+                } else {
+                    retryFuture = future;
+                }
+            }
         } catch (RuntimeException rejected) {
             synchronized (this) {
                 retryScheduled = false;
+                retryFuture = null;
             }
             errorListener.onError("Unable to schedule snapshot write retry", failure != null ? failure : rejected);
         }
     }
 
     /**
-     * Writes the final snapshot as a FIFO barrier behind any in-flight drain write and waits until
-     * exactly this snapshot has been persisted. Older pending snapshots are superseded.
+     * Writes the final snapshot as a FIFO barrier behind any in-flight drain write, waits until
+     * exactly this snapshot has been persisted, and closes the writer so queued retries and any
+     * later publish() calls are ignored. Older pending snapshots are superseded.
      *
      * @return {@code true} only when the final snapshot was written successfully in time
      */
     public boolean flushFinal(String snapshot, long timeoutMs) {
         synchronized (this) {
+            closed = true;
+            generation++;
             pendingSnapshot = null;
+            retryScheduled = false;
+            if (retryFuture != null) {
+                retryFuture.cancel(false);
+                retryFuture = null;
+            }
         }
         try {
             Future<Void> result = ioExecutor.submit(() -> {

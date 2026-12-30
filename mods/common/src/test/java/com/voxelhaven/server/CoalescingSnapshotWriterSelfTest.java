@@ -26,6 +26,7 @@ public final class CoalescingSnapshotWriterSelfTest {
         testFlushFinalWaitsForExactFinalSnapshot();
         testFailureBackoffAndRetryTrigger();
         testFlushFinalReportsFailureExplicitly();
+        testFlushFinalCancelsPendingRetryAndRejectsLaterPublishes();
         System.out.println("CoalescingSnapshotWriterSelfTest: all tests passed");
     }
 
@@ -237,6 +238,55 @@ public final class CoalescingSnapshotWriterSelfTest {
         } finally {
             slowIo.shutdownNow();
             slowRetry.shutdownNow();
+        }
+    }
+
+    private static void testFlushFinalCancelsPendingRetryAndRejectsLaterPublishes() throws Exception {
+        ExecutorService io = newIo();
+        ScheduledExecutorService retry = newRetry();
+        try {
+            List<String> written = Collections.synchronizedList(new ArrayList<>());
+            AtomicInteger failures = new AtomicInteger();
+            AtomicInteger errors = new AtomicInteger();
+            AtomicInteger triggers = new AtomicInteger();
+            AtomicReference<CoalescingSnapshotWriter> writerRef = new AtomicReference<>();
+
+            CoalescingSnapshotWriter writer = new CoalescingSnapshotWriter(
+                    snapshot -> {
+                        if (failures.incrementAndGet() == 1) {
+                            throw new IOException("transient failure");
+                        }
+                        written.add(snapshot);
+                    },
+                    (message, error) -> errors.incrementAndGet(),
+                    () -> {
+                        triggers.incrementAndGet();
+                        writerRef.get().publish("retry");
+                    },
+                    io,
+                    retry,
+                    200,
+                    400
+            );
+            writerRef.set(writer);
+
+            writer.publish("first");
+            awaitCondition(() -> errors.get() >= 1, 2000, "initial failure should schedule a retry");
+
+            assertTrue(writer.flushFinal("final", 2000), "flushFinal should succeed");
+            // Late publish from an obsolete owner must be ignored after flushFinal().
+            writer.publish("late-publish");
+            // Wait well past the originally scheduled 200ms retry window.
+            Thread.sleep(450);
+
+            assertEquals(0, triggers.get(), "queued retry trigger must be cancelled by flushFinal");
+            synchronized (written) {
+                assertEquals(1, written.size(), "nothing may be written after final flush: " + written);
+                assertEquals("final", written.get(0), "only the final snapshot should be persisted");
+            }
+        } finally {
+            io.shutdownNow();
+            retry.shutdownNow();
         }
     }
 

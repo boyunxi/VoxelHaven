@@ -60,6 +60,8 @@ public class VoxelHavenConfig {
     public boolean deathGraveEnabled = true;
     public boolean quickToolsAllowPocketWorkbench = true;
     public boolean quickToolsAllowEnderChest = true;
+    /** Monotonic revision bumped on every module toggle so caches can refresh on direct config edits. */
+    private transient volatile int moduleRevision = 0;
 
     public static VoxelHavenConfig get() {
         VoxelHavenConfig local = instance;
@@ -83,8 +85,13 @@ public class VoxelHavenConfig {
         return enabledModules.getOrDefault(moduleId, fallback);
     }
 
+    public int getModuleRevision() {
+        return moduleRevision;
+    }
+
     public void setModuleEnabled(String moduleId, boolean enabled) {
         enabledModules.put(moduleId, enabled);
+        moduleRevision++;
     }
 
     public static Path configPath() {

@@ -5,6 +5,8 @@ plugins {
 
 neoForge {
     neoFormVersion = neo_form_version
+    // Make Minecraft classes available to the plain-JVM self-test source set.
+    addModdingDependenciesTo(sourceSets.test)
 }
 
 dependencies {
@@ -48,6 +50,15 @@ tasks.register('snapshotWriterSelfTest', JavaExec) {
     mainClass = 'com.voxelhaven.server.CoalescingSnapshotWriterSelfTest'
 }
 
+tasks.register('moduleManagerSelfTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs ModuleManager active-snapshot refresh regression tests'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.voxelhaven.modules.ModuleManagerSelfTest'
+}
+
 tasks.named('check') {
     dependsOn tasks.named('snapshotWriterSelfTest')
+    dependsOn tasks.named('moduleManagerSelfTest')
 }
