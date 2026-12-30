@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 
-use crate::state::voxelhaven_home_dir;
+use crate::runtime::{classpath_separator, PreparedRuntime};
+use crate::state::default_runtime_dir;
 use crate::yggdrasil::AuthProfile;
 
 #[derive(Debug, Clone)]
@@ -15,6 +17,7 @@ pub struct LaunchSpec<'a> {
     pub memory_mb: u32,
     pub server_address: Option<&'a str>,
     pub profile: &'a AuthProfile,
+    pub prepared_runtime: Option<&'a PreparedRuntime>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,13 +27,43 @@ pub struct BuiltLaunchCommand {
     pub args: Vec<String>,
     pub display_command: String,
     pub instance_dir: String,
+    pub classpath_count: usize,
+    pub module_path_count: usize,
+    pub runtime_ready: bool,
 }
 
-/// Builds a preview/template JVM launch command for the selected loader.
-/// Full Mojang + NeoForge/Fabric classpath & version-profile bootstrapping is tracked for PR #2.
+fn format_display_command(java: &str, args: &[String]) -> String {
+    std::iter::once(java)
+        .chain(args.iter().map(String::as_str))
+        .map(|a| {
+            if a.contains(' ') {
+                format!("\"{a}\"")
+            } else {
+                a.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn expand_runtime_arg(
+    arg: &str,
+    natives_dir: &Path,
+    libraries_dir: &str,
+    version_id: &str,
+) -> String {
+    arg.replace("${natives_directory}", &natives_dir.to_string_lossy())
+        .replace("${launcher_name}", "VoxelHavenLauncher")
+        .replace("${launcher_version}", "1.0.0")
+        .replace("${library_directory}", libraries_dir)
+        .replace("${classpath_separator}", classpath_separator())
+        .replace("${version_name}", version_id)
+}
+
+/// Builds a JVM launch command. When `spec.prepared_runtime` is `Some`, emits real
+/// `-p` / `-cp` / LWJGL / FML args ready to boot Minecraft 1.21.1; otherwise emits a template preview.
 pub fn build_launch_command(spec: LaunchSpec<'_>) -> BuiltLaunchCommand {
     let loader = crate::state::normalize_loader(spec.loader);
-    let java = spec.java_executable.unwrap_or("java").to_string();
     let max_mem = spec.memory_mb.max(1024);
     let min_mem = max_mem.min(1024).max(512);
 
@@ -42,59 +75,152 @@ pub fn build_launch_command(spec: LaunchSpec<'_>) -> BuiltLaunchCommand {
         "-XX:MaxGCPauseMillis=100".to_string(),
         "-XX:+UnlockExperimentalVMOptions".to_string(),
         "-XX:+DisableExplicitGC".to_string(),
-        "-Dminecraft.launcher.brand=VoxelHavenTauriLauncher".to_string(),
-        "-Dminecraft.launcher.version=1.0.0".to_string(),
     ];
 
-    if spec.profile.mode == "yggdrasil" {
-        if let Some(ygg_url) = &spec.profile.yggdrasil_url {
-            let injector = spec
-                .authlib_injector_jar
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| {
-                    voxelhaven_home_dir()
-                        .join("authlib-injector.jar")
-                        .to_string_lossy()
-                        .to_string()
-                });
-            args.push(format!("-javaagent:{injector}={ygg_url}"));
+    let (java, classpath_count, module_path_count, runtime_ready) = if let Some(rt) =
+        spec.prepared_runtime
+    {
+        let java_bin = spec
+            .java_executable
+            .unwrap_or(&rt.java_executable)
+            .to_string();
+        let natives_dir = spec.instance_dir.join("natives");
+
+        for jvm_arg in &rt.vanilla_jvm_args {
+            args.push(expand_runtime_arg(
+                jvm_arg,
+                &natives_dir,
+                &rt.libraries_dir,
+                &rt.version_id,
+            ));
         }
-    }
 
-    let main_class = if loader == "neoforge" || loader == "hybrid" {
-        "cpw.mods.bootstraplauncher.BootstrapLauncher"
+        if spec.profile.mode == "yggdrasil" {
+            if let Some(ygg_url) = &spec.profile.yggdrasil_url {
+                let injector = spec
+                    .authlib_injector_jar
+                    .map(ToOwned::to_owned)
+                    .or_else(|| rt.authlib_injector_jar.clone())
+                    .unwrap_or_else(|| {
+                        default_runtime_dir()
+                            .join("authlib-injector")
+                            .join("authlib-injector.jar")
+                            .to_string_lossy()
+                            .to_string()
+                    });
+                args.push(format!("-javaagent:{injector}={ygg_url}"));
+            }
+        }
+
+        for jvm_arg in &rt.loader_jvm_args {
+            args.push(expand_runtime_arg(
+                jvm_arg,
+                &natives_dir,
+                &rt.libraries_dir,
+                &rt.version_id,
+            ));
+        }
+
+        args.push("-cp".to_string());
+        args.push(rt.classpath.join(classpath_separator()));
+        args.push(rt.main_class.clone());
+
+        args.extend([
+            "--username".to_string(),
+            spec.profile.username.clone(),
+            "--version".to_string(),
+            rt.version_id.clone(),
+            "--gameDir".to_string(),
+            spec.instance_dir.to_string_lossy().to_string(),
+            "--assetsDir".to_string(),
+            rt.assets_dir.clone(),
+            "--assetIndex".to_string(),
+            rt.asset_index_id.clone(),
+            "--uuid".to_string(),
+            spec.profile.uuid.clone(),
+            "--accessToken".to_string(),
+            if spec.profile.mode == "yggdrasil" {
+                "***REDACTED***".to_string()
+            } else {
+                "0".to_string()
+            },
+            "--clientId".to_string(),
+            String::new(),
+            "--xuid".to_string(),
+            String::new(),
+            "--userType".to_string(),
+            if spec.profile.mode == "yggdrasil" {
+                "mojang".to_string()
+            } else {
+                "legacy".to_string()
+            },
+            "--versionType".to_string(),
+            "VoxelHaven".to_string(),
+        ]);
+
+        for game_arg in &rt.loader_game_args {
+            args.push(game_arg.clone());
+        }
+
+        (java_bin, rt.classpath.len(), rt.module_path.len(), true)
     } else {
-        "net.fabricmc.loader.impl.launch.knot.KnotClient"
-    };
+        let java_bin = spec.java_executable.unwrap_or("java").to_string();
+        args.push("-Dminecraft.launcher.brand=VoxelHavenTauriLauncher".to_string());
+        args.push("-Dminecraft.launcher.version=1.0.0".to_string());
 
-    let assets_dir = spec.instance_dir.join("assets");
-    args.extend([
-        main_class.to_string(),
-        "--username".to_string(),
-        spec.profile.username.clone(),
-        "--version".to_string(),
-        format!("VoxelHaven-{loader}-{}", spec.minecraft_version),
-        "--gameDir".to_string(),
-        spec.instance_dir.to_string_lossy().to_string(),
-        "--assetsDir".to_string(),
-        assets_dir.to_string_lossy().to_string(),
-        "--assetIndex".to_string(),
-        "17".to_string(),
-        "--uuid".to_string(),
-        spec.profile.uuid.clone(),
-        "--accessToken".to_string(),
         if spec.profile.mode == "yggdrasil" {
-            "***REDACTED***".to_string()
+            if let Some(ygg_url) = &spec.profile.yggdrasil_url {
+                let injector = spec
+                    .authlib_injector_jar
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        default_runtime_dir()
+                            .join("authlib-injector")
+                            .join("authlib-injector.jar")
+                            .to_string_lossy()
+                            .to_string()
+                    });
+                args.push(format!("-javaagent:{injector}={ygg_url}"));
+            }
+        }
+
+        let main_class = if loader == "neoforge" || loader == "hybrid" {
+            "cpw.mods.bootstraplauncher.BootstrapLauncher"
         } else {
-            "0".to_string()
-        },
-        "--userType".to_string(),
-        if spec.profile.mode == "yggdrasil" {
-            "mojang".to_string()
-        } else {
-            "legacy".to_string()
-        },
-    ]);
+            "net.fabricmc.loader.impl.launch.knot.KnotClient"
+        };
+
+        let assets_dir = spec.instance_dir.join("assets");
+        args.extend([
+            main_class.to_string(),
+            "--username".to_string(),
+            spec.profile.username.clone(),
+            "--version".to_string(),
+            format!("VoxelHaven-{loader}-{}", spec.minecraft_version),
+            "--gameDir".to_string(),
+            spec.instance_dir.to_string_lossy().to_string(),
+            "--assetsDir".to_string(),
+            assets_dir.to_string_lossy().to_string(),
+            "--assetIndex".to_string(),
+            "17".to_string(),
+            "--uuid".to_string(),
+            spec.profile.uuid.clone(),
+            "--accessToken".to_string(),
+            if spec.profile.mode == "yggdrasil" {
+                "***REDACTED***".to_string()
+            } else {
+                "0".to_string()
+            },
+            "--userType".to_string(),
+            if spec.profile.mode == "yggdrasil" {
+                "mojang".to_string()
+            } else {
+                "legacy".to_string()
+            },
+        ]);
+
+        (java_bin, 0, 0, false)
+    };
 
     if let Some(addr) = spec.server_address {
         if !addr.trim().is_empty() {
@@ -103,43 +229,56 @@ pub fn build_launch_command(spec: LaunchSpec<'_>) -> BuiltLaunchCommand {
         }
     }
 
-    let display_parts: Vec<String> = std::iter::once(java.clone())
-        .chain(args.iter().cloned())
-        .map(|a| {
-            if a.contains(' ') {
-                format!("\"{a}\"")
-            } else {
-                a
-            }
-        })
-        .collect();
-
+    let display_command = format_display_command(&java, &args);
     BuiltLaunchCommand {
         executable: java,
         args,
-        display_command: display_parts.join(" "),
+        display_command,
         instance_dir: spec.instance_dir.to_string_lossy().to_string(),
+        classpath_count,
+        module_path_count,
+        runtime_ready,
     }
 }
 
-pub fn spawn_game(spec: LaunchSpec<'_>) -> Result<u32, String> {
+/// Replaces `"***REDACTED***"` ONLY when immediately following `"--accessToken"`.
+pub fn build_real_args(built: &BuiltLaunchCommand, profile: &AuthProfile) -> Vec<String> {
+    let mut real = Vec::with_capacity(built.args.len());
+    let mut after_access_token = false;
+    for arg in &built.args {
+        if after_access_token && arg == "***REDACTED***" {
+            real.push(profile.access_token.clone());
+        } else {
+            real.push(arg.clone());
+        }
+        after_access_token = arg == "--accessToken";
+    }
+    real
+}
+
+pub fn spawn_game_piped(spec: LaunchSpec<'_>) -> Result<(Child, BuiltLaunchCommand), String> {
+    fs::create_dir_all(spec.instance_dir)
+        .map_err(|e| format!("创建实例目录失败 {}: {e}", spec.instance_dir.display()))?;
+    fs::create_dir_all(spec.instance_dir.join("natives"))
+        .map_err(|e| format!("创建 natives 目录失败: {e}"))?;
+
     let built = build_launch_command(spec.clone());
+    let real_args = build_real_args(&built, spec.profile);
+
     let mut cmd = Command::new(&built.executable);
-    // Replace redacted access token for actual spawn
-    let real_args: Vec<String> = built
-        .args
-        .into_iter()
-        .map(|a| {
-            if a == "***REDACTED***" {
-                spec.profile.access_token.clone()
-            } else {
-                a
-            }
-        })
-        .collect();
-    cmd.args(real_args).current_dir(spec.instance_dir);
+    cmd.args(real_args)
+        .current_dir(spec.instance_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
     let child = cmd
         .spawn()
         .map_err(|e| format!("启动 Java 进程失败 ({}): {e}", built.executable))?;
+    Ok((child, built))
+}
+
+pub fn spawn_game(spec: LaunchSpec<'_>) -> Result<u32, String> {
+    let (child, _) = spawn_game_piped(spec)?;
     Ok(child.id())
 }

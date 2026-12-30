@@ -12,6 +12,10 @@ pub struct LauncherState {
     pub memory_mb: u32,
     pub server_address: String,
     pub theme: String,
+    #[serde(default)]
+    pub java_path: Option<String>,
+    #[serde(default)]
+    pub auto_connect: bool,
     pub profile: AuthProfile,
 }
 
@@ -23,6 +27,8 @@ impl Default for LauncherState {
             memory_mb: 4096,
             server_address: "127.0.0.1:25565".to_string(),
             theme: "CLASSIC_OAK".to_string(),
+            java_path: None,
+            auto_connect: false,
             profile: create_offline_profile("VoxelPlayer"),
         }
     }
@@ -49,6 +55,10 @@ pub fn state_file_path() -> PathBuf {
 pub fn default_instance_dir(loader: &str) -> PathBuf {
     let safe_loader = normalize_loader(loader);
     voxelhaven_home_dir().join("instances").join(safe_loader)
+}
+
+pub fn default_runtime_dir() -> PathBuf {
+    voxelhaven_home_dir().join("runtime")
 }
 
 pub fn load_state() -> LauncherState {
