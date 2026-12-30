@@ -4,7 +4,21 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
+
+pub fn validate_safe_filename(name: &str) -> Result<(), String> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(format!("非法模组文件名: {name}"));
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err(format!("模组文件名不允许包含路径分隔符: {name}"));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(format!("非法模组文件名路径: {name}")),
+    }
+}
 
 use crate::state::normalize_loader;
 
@@ -114,8 +128,13 @@ pub fn sync_instance(
     let mut skipped_optional = Vec::new();
     let mut active_files = HashSet::new();
 
+    let mut required_files = HashSet::new();
     for mod_item in &manifest.mods {
-        if !mod_item.enabled {
+        validate_safe_filename(&mod_item.file_name)?;
+        if mod_item.required {
+            required_files.insert(mod_item.file_name.clone());
+        }
+        if !mod_item.required && !mod_item.enabled {
             skipped_optional.push(mod_item.file_name.clone());
             continue;
         }
@@ -159,7 +178,10 @@ pub fn sync_instance(
 
     let mut removed = Vec::new();
     for old_file in prev_managed {
-        if !active_files.contains(&old_file) {
+        if validate_safe_filename(&old_file).is_err() {
+            continue;
+        }
+        if !active_files.contains(&old_file) && !required_files.contains(&old_file) {
             let old_path = mods_dir.join(&old_file);
             if old_path.exists() {
                 let _ = fs::remove_file(&old_path);

@@ -259,7 +259,7 @@ export default function App() {
             className="sm:col-span-2 pixel-btn-accent py-3 text-sm flex items-center justify-center gap-2"
           >
             {syncing ? <RefreshCw className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-            {syncing ? 'Rust 核心校验同步中...' : `同步 ${loader.toUpperCase()} 1.21.1 模组并生成启动指令`}
+            {syncing ? 'Rust 核心校验同步中...' : `同步 ${loader.toUpperCase()} 1.21.1 模组并预览启动指令`}
           </button>
           <button
             onClick={handleLaunch}

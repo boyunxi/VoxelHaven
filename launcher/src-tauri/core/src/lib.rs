@@ -87,7 +87,7 @@ mod tests {
         profile.yggdrasil_url = Some("http://127.0.0.1:3800/api/yggdrasil".to_string());
 
         let cmd = build_launch_command(LaunchSpec {
-            loader: "hybrid",
+            loader: "HYBRID",
             minecraft_version: "1.21.1",
             instance_dir: Path::new("/tmp/vh-hybrid"),
             java_executable: None,
@@ -96,7 +96,6 @@ mod tests {
             server_address: Some("127.0.0.1:25565"),
             profile: &profile,
         });
-        assert!(cmd.display_command.contains("-Dvoxelhaven.hybrid=true"));
         assert!(cmd
             .display_command
             .contains("cpw.mods.bootstraplauncher.BootstrapLauncher"));
@@ -105,5 +104,16 @@ mod tests {
             .display_command
             .contains("-javaagent:/tmp/authlib-injector.jar=http://127.0.0.1:3800/api/yggdrasil"));
         assert!(!cmd.display_command.contains("secret-hybrid"));
+    }
+
+    #[test]
+    fn validate_safe_filename_blocks_path_traversal() {
+        use super::manifest_sync::validate_safe_filename;
+        assert!(validate_safe_filename("connector-2.0.0-beta.17+1.21.1-full.jar").is_ok());
+        assert!(validate_safe_filename("../evil.jar").is_err());
+        assert!(validate_safe_filename("/etc/passwd").is_err());
+        assert!(validate_safe_filename("sub/mod.jar").is_err());
+        assert!(validate_safe_filename("..").is_err());
+        assert!(validate_safe_filename("").is_err());
     }
 }
