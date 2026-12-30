@@ -5,6 +5,7 @@ import com.google.gson.GsonBuilder;
 import com.voxelhaven.VoxelHavenConstants;
 import com.voxelhaven.config.VoxelHavenConfig;
 import com.voxelhaven.network.SyncProfilePayload;
+import com.voxelhaven.server.CoalescingSnapshotWriter;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
@@ -34,7 +35,6 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 public class RealmDataStore {
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
@@ -116,13 +116,28 @@ public class RealmDataStore {
 
     private final MinecraftServer server;
     private final Path filePath;
+    private final CoalescingSnapshotWriter snapshotWriter;
     private RealmState state = new RealmState();
     private boolean dirty = false;
-    private boolean flushScheduled = false;
+    private boolean flushQueuedOnServer = false;
 
     public RealmDataStore(MinecraftServer server) {
         this.server = server;
         this.filePath = server.getWorldPath(LevelResource.ROOT).resolve("voxelhaven_realm.json");
+        this.snapshotWriter = new CoalescingSnapshotWriter(
+                this::writeJsonToDisk,
+                (message, error) -> VoxelHavenConstants.LOG.error(
+                        "Failed to persist realm data to {}: {} ({})",
+                        filePath,
+                        message,
+                        error != null ? error.getMessage() : "no cause"
+                ),
+                this::save,
+                IO_WRITER,
+                RETRY_SCHEDULER,
+                500L,
+                5_000L
+        );
         load();
     }
 
@@ -157,9 +172,9 @@ public class RealmDataStore {
         boolean shouldSchedule;
         synchronized (this) {
             dirty = true;
-            shouldSchedule = !flushScheduled;
+            shouldSchedule = !flushQueuedOnServer;
             if (shouldSchedule) {
-                flushScheduled = true;
+                flushQueuedOnServer = true;
             }
         }
         if (shouldSchedule) {
@@ -170,7 +185,7 @@ public class RealmDataStore {
     private void flushOnServerThread() {
         String json;
         synchronized (this) {
-            flushScheduled = false;
+            flushQueuedOnServer = false;
             if (!dirty) {
                 return;
             }
@@ -183,65 +198,45 @@ public class RealmDataStore {
                 return;
             }
         }
-        enqueueDiskWrite(json);
+        snapshotWriter.publish(json);
     }
 
     /**
-     * Synchronously serializes and persists the latest state (used on server shutdown). Waits for
-     * the writer queue so previously queued snapshots can never overwrite this newer one.
+     * Synchronously serializes and persists the latest state (used on server shutdown). The final
+     * snapshot is queued as a FIFO barrier after any in-flight write and awaited explicitly; the
+     * method only returns {@code true} once that exact snapshot hit disk.
      */
-    public void flushSync() {
+    public boolean flushSync() {
         String json;
         synchronized (this) {
-            flushScheduled = false;
+            flushQueuedOnServer = false;
             dirty = false;
             try {
                 json = GSON.toJson(state);
             } catch (RuntimeException e) {
                 dirty = true;
                 VoxelHavenConstants.LOG.error("Failed to serialize realm data on flush: {}", e.getMessage());
-                return;
+                return false;
             }
         }
-        try {
-            IO_WRITER.submit(() -> writeJsonToDisk(json)).get(5, TimeUnit.SECONDS);
-        } catch (Exception e) {
-            VoxelHavenConstants.LOG.warn("Failed to flush realm data to {}: {}", filePath, e.getMessage());
-        }
-    }
-
-    private void enqueueDiskWrite(String json) {
-        IO_WRITER.execute(() -> writeJsonToDisk(json));
-    }
-
-    private void writeJsonToDisk(String json) {
-        try {
-            Files.createDirectories(filePath.getParent());
-            Path tmp = filePath.resolveSibling(filePath.getFileName() + ".tmp");
-            Files.writeString(tmp, json, StandardCharsets.UTF_8);
-            try {
-                Files.move(tmp, filePath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(tmp, filePath, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } catch (IOException e) {
-            VoxelHavenConstants.LOG.error("Failed to save realm data to {}: {}", filePath, e.getMessage());
-            boolean retry;
+        boolean ok = snapshotWriter.flushFinal(json, 15_000L);
+        if (!ok) {
             synchronized (this) {
                 dirty = true;
-                retry = !flushScheduled;
-                if (retry) {
-                    flushScheduled = true;
-                }
             }
-            if (retry) {
-                RETRY_SCHEDULER.schedule(() -> {
-                    synchronized (this) {
-                        flushScheduled = false;
-                    }
-                    save();
-                }, 5, TimeUnit.SECONDS);
-            }
+            VoxelHavenConstants.LOG.error("Failed to flush realm data to {} before shutdown", filePath);
+        }
+        return ok;
+    }
+
+    private void writeJsonToDisk(String json) throws IOException {
+        Files.createDirectories(filePath.getParent());
+        Path tmp = filePath.resolveSibling(filePath.getFileName() + ".tmp");
+        Files.writeString(tmp, json, StandardCharsets.UTF_8);
+        try {
+            Files.move(tmp, filePath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(tmp, filePath, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 

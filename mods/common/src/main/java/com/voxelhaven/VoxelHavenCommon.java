@@ -119,7 +119,9 @@ public final class VoxelHavenCommon {
                 bridgeHttp = null;
             }
             if (dataStore != null) {
-                dataStore.flushSync();
+                if (!dataStore.flushSync()) {
+                    VoxelHavenConstants.LOG.error("Realm data flush did not complete cleanly on server stop");
+                }
                 dataStore = null;
             }
         });
