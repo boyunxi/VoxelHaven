@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { inspectModJar, type DetectedModLoader } from './jarInspect.js';
+import { inspectModJar, type DetectedModLoader, type JarInspectionResult } from './jarInspect.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const SERVER_ROOT = path.resolve(__dirname, '..');
@@ -134,10 +134,35 @@ function listModJars(dir: string): string[] {
     .sort();
 }
 
+const uploadedJarCache = new Map<
+  string,
+  { size: number; mtimeMs: number; sha256: string; info: JarInspectionResult }
+>();
+
+function uploadedModIdFromFileName(fileName: string): string {
+  return `uploaded-${crypto.createHash('sha256').update(fileName).digest('hex').slice(0, 12)}`;
+}
+
+function inspectCachedUploadedJar(fullPath: string, fileName: string) {
+  const stat = fs.statSync(fullPath);
+  const cached = uploadedJarCache.get(fullPath);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+    return cached;
+  }
+  const buf = fs.readFileSync(fullPath);
+  const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+  const info = inspectModJar(buf, fileName);
+  const entry = { size: stat.size, mtimeMs: stat.mtimeMs, sha256, info };
+  uploadedJarCache.set(fullPath, entry);
+  return entry;
+}
+
 function mergeEnabledState(fresh: ModManifestItem[], previous?: ModManifestItem[]): ModManifestItem[] {
   if (!previous?.length) return fresh;
   const prevMap = new Map(previous.map((m) => [m.id, m.enabled]));
-  return fresh.map((item) => (prevMap.has(item.id) ? { ...item, enabled: Boolean(prevMap.get(item.id)) } : item));
+  return fresh.map((item) =>
+    !item.required && prevMap.has(item.id) ? { ...item, enabled: Boolean(prevMap.get(item.id)) } : item,
+  );
 }
 
 export function scanLoaderMods(loader: 'fabric' | 'neoforge', previous?: ModManifestItem[]): ModManifestItem[] {
@@ -166,18 +191,16 @@ export function scanLoaderMods(loader: 'fabric' | 'neoforge', previous?: ModMani
   // Include compatible uploaded mods
   for (const fileName of listModJars(MODS_UPLOAD_DIR)) {
     const full = path.join(MODS_UPLOAD_DIR, fileName);
-    const buf = fs.readFileSync(full);
-    const info = inspectModJar(buf, fileName);
+    const { size, sha256, info } = inspectCachedUploadedJar(full, fileName);
     if (info.modLoader !== loader && info.modLoader !== 'dual') continue;
-    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
     const modId = info.modId || path.basename(fileName, '.jar');
     items.push({
-      id: `uploaded-${modId}`,
+      id: uploadedModIdFromFileName(fileName),
       name: info.name || modId,
       fileName,
       sourcePath: full,
       version: info.version || '1.0.0',
-      size: buf.byteLength,
+      size,
       sha256,
       required: false,
       enabled: true,
@@ -280,17 +303,15 @@ export function scanHybridMods(previous?: ModManifestItem[]): ModManifestItem[] 
   // 4. User-uploaded NeoForge / Fabric / Dual mods
   for (const fileName of listModJars(MODS_UPLOAD_DIR)) {
     const full = path.join(MODS_UPLOAD_DIR, fileName);
-    const buf = fs.readFileSync(full);
-    const info = inspectModJar(buf, fileName);
-    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    const { size, sha256, info } = inspectCachedUploadedJar(full, fileName);
     const modId = info.modId || path.basename(fileName, '.jar');
     items.push({
-      id: `uploaded-${modId}`,
+      id: uploadedModIdFromFileName(fileName),
       name: info.name || modId,
       fileName,
       sourcePath: full,
       version: info.version || '1.0.0',
-      size: buf.byteLength,
+      size,
       sha256,
       required: false,
       enabled: true,
@@ -399,25 +420,29 @@ export function getStore(): StoreState {
   if (cachedStore) return cachedStore;
   ensureDirs();
   if (fs.existsSync(STORE_FILE)) {
+    const raw = fs.readFileSync(STORE_FILE, 'utf8');
+    let parsed: StoreState;
     try {
-      const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8')) as StoreState;
-      let dirty = false;
-      if (!parsed.manifests.hybrid) {
-        parsed.manifests.hybrid = createHybridManifest(
-          parsed.defaultServerAddress || '127.0.0.1:25565',
-          new Date().toISOString(),
-        );
-        dirty = true;
-      }
-      if (dirty) {
-        saveStore(parsed);
-      } else {
-        cachedStore = parsed;
-      }
-      return cachedStore!;
-    } catch {
-      // Recreate if corrupted
+      parsed = JSON.parse(raw) as StoreState;
+    } catch (err) {
+      const backup = `${STORE_FILE}.corrupt.${Date.now()}.bak`;
+      fs.copyFileSync(STORE_FILE, backup);
+      throw new Error(`store.json 解析失败，已备份至 ${backup}（未重置账号密码）: ${String(err)}`);
     }
+    let dirty = false;
+    if (!parsed.manifests.hybrid) {
+      parsed.manifests.hybrid = createHybridManifest(
+        parsed.defaultServerAddress || '127.0.0.1:25565',
+        new Date().toISOString(),
+      );
+      dirty = true;
+    }
+    if (dirty) {
+      saveStore(parsed);
+    } else {
+      cachedStore = parsed;
+    }
+    return cachedStore!;
   }
   cachedStore = createInitialStore();
   saveStore(cachedStore);
@@ -426,6 +451,8 @@ export function getStore(): StoreState {
 
 export function saveStore(store: StoreState): void {
   ensureDirs();
-  fs.writeFileSync(STORE_FILE, JSON.stringify(store, null, 2), 'utf8');
+  const tmpFile = `${STORE_FILE}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), 'utf8');
+  fs.renameSync(tmpFile, STORE_FILE);
   cachedStore = store;
 }

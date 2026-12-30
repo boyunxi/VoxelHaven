@@ -17,8 +17,11 @@ interface ZipEntry {
   name: string;
   method: number;
   compressedSize: number;
+  uncompressedSize: number;
   localHeaderOffset: number;
 }
+
+const MAX_METADATA_BYTES = 4 * 1024 * 1024;
 
 function readZipEntries(buffer: Buffer): ZipEntry[] | null {
   if (buffer.length < 22) return null;
@@ -43,6 +46,7 @@ function readZipEntries(buffer: Buffer): ZipEntry[] | null {
     if (buffer.readUInt32LE(cursor) !== 0x02014b50) break;
     const method = buffer.readUInt16LE(cursor + 10);
     const compressedSize = buffer.readUInt32LE(cursor + 20);
+    const uncompressedSize = buffer.readUInt32LE(cursor + 24);
     const nameLen = buffer.readUInt16LE(cursor + 28);
     const extraLen = buffer.readUInt16LE(cursor + 30);
     const commentLen = buffer.readUInt16LE(cursor + 32);
@@ -50,13 +54,16 @@ function readZipEntries(buffer: Buffer): ZipEntry[] | null {
     const nameStart = cursor + 46;
     if (nameStart + nameLen > buffer.length) break;
     const name = buffer.toString('utf8', nameStart, nameStart + nameLen);
-    entries.push({ name, method, compressedSize, localHeaderOffset });
+    entries.push({ name, method, compressedSize, uncompressedSize, localHeaderOffset });
     cursor = nameStart + nameLen + extraLen + commentLen;
   }
   return entries;
 }
 
 function extractEntryText(buffer: Buffer, entry: ZipEntry): string | null {
+  if (entry.uncompressedSize === 0xffffffff || entry.uncompressedSize > MAX_METADATA_BYTES) {
+    return null;
+  }
   const lh = entry.localHeaderOffset;
   if (lh + 30 > buffer.length) return null;
   if (buffer.readUInt32LE(lh) !== 0x04034b50) return null;
@@ -68,7 +75,9 @@ function extractEntryText(buffer: Buffer, entry: ZipEntry): string | null {
   const raw = buffer.subarray(dataStart, dataEnd);
   try {
     if (entry.method === 0) return raw.toString('utf8');
-    if (entry.method === 8) return zlib.inflateRawSync(raw).toString('utf8');
+    if (entry.method === 8) {
+      return zlib.inflateRawSync(raw, { maxOutputLength: MAX_METADATA_BYTES }).toString('utf8');
+    }
   } catch {
     return null;
   }
@@ -76,13 +85,13 @@ function extractEntryText(buffer: Buffer, entry: ZipEntry): string | null {
 }
 
 function parseTomlStringField(toml: string, field: string): string | undefined {
-  const re = new RegExp(`^\\s*${field}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|'''([\\s\\S]*?)''')`, 'm');
+  const re = new RegExp(`^\\s*${field}\\s*=\\s*(?:"([^"]*)"|'''([\\s\\S]*?)'''|'([^']*)')`, 'm');
   const m = toml.match(re);
   if (!m) return undefined;
   return (m[1] ?? m[2] ?? m[3] ?? '').trim() || undefined;
 }
 
-export function inspectModJar(buffer: Buffer, fileName: string): JarInspectionResult {
+export function inspectModJar(buffer: Buffer, _fileName: string): JarInspectionResult {
   const entries = readZipEntries(buffer);
   if (!entries) {
     return {
@@ -93,7 +102,6 @@ export function inspectModJar(buffer: Buffer, fileName: string): JarInspectionRe
     };
   }
 
-  const lowerName = fileName.toLowerCase();
   const fabricEntry = entries.find((e) => e.name === 'fabric.mod.json');
   const neoEntry = entries.find(
     (e) => e.name === 'META-INF/neoforge.mods.toml' || e.name === 'META-INF/mods.toml',
@@ -133,13 +141,7 @@ export function inspectModJar(buffer: Buffer, fileName: string): JarInspectionRe
   }
 
   let modLoader: DetectedModLoader = 'unknown';
-  if (
-    lowerName.startsWith('connector-') ||
-    lowerName.startsWith('connectorextras-') ||
-    lowerName.startsWith('forgified-fabric-api-')
-  ) {
-    modLoader = 'hybrid-core';
-  } else if (hasFabricJson && hasNeoForgeToml) {
+  if (hasFabricJson && hasNeoForgeToml) {
     modLoader = 'dual';
   } else if (hasNeoForgeToml) {
     modLoader = 'neoforge';

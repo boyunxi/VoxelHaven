@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Box,
@@ -128,6 +128,53 @@ export default function App() {
   const [bridgeUrl, setBridgeUrl] = useState('http://127.0.0.1:25580');
   const [bridgeToken, setBridgeToken] = useState('');
 
+  // Admin auth state
+  const [adminToken, setAdminToken] = useState<string>(
+    () => sessionStorage.getItem('vh_admin_token') || '',
+  );
+  const [adminUser, setAdminUser] = useState<string>(
+    () => sessionStorage.getItem('vh_admin_user') || '',
+  );
+  const [adminLoginName, setAdminLoginName] = useState('SteveAdmin');
+  const [adminLoginPass, setAdminLoginPass] = useState('');
+  const manifestReqSeq = useRef(0);
+
+  const authHeaders = useCallback(
+    (extra?: Record<string, string>): Record<string, string> => ({
+      ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+      ...(extra || {}),
+    }),
+    [adminToken],
+  );
+
+  const adminLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await fetch('/api/admin/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: adminLoginName, password: adminLoginPass }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showToast(`登录失败: ${data.error || '请检查账号密码'}`);
+      return;
+    }
+    setAdminToken(data.token);
+    setAdminUser(data.account?.username || adminLoginName);
+    setAdminLoginPass('');
+    sessionStorage.setItem('vh_admin_token', data.token);
+    sessionStorage.setItem('vh_admin_user', data.account?.username || adminLoginName);
+    showToast(`管理员已登录: ${data.account?.username || adminLoginName}`);
+  };
+
+  const adminLogout = () => {
+    setAdminToken('');
+    setAdminUser('');
+    sessionStorage.removeItem('vh_admin_token');
+    sessionStorage.removeItem('vh_admin_user');
+    showToast('已退出管理员登录');
+  };
+
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(null), 2600);
@@ -158,8 +205,11 @@ export default function App() {
   }, []);
 
   const loadManifest = useCallback(async (loader: LoaderChoice) => {
+    const seq = ++manifestReqSeq.current;
     const data = await fetch(`/api/distribution/manifest/${loader}`).then((r) => r.json());
-    setManifest(data);
+    if (seq === manifestReqSeq.current) {
+      setManifest(data);
+    }
   }, []);
 
   useEffect(() => {
@@ -168,41 +218,80 @@ export default function App() {
   }, [loadAll, loadManifest, manifestLoader]);
 
   useEffect(() => {
+    if (!adminToken) return;
+    let disposed = false;
+    let ws: WebSocket | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws/console`);
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === 'snapshot') setLogs(msg.payload);
-        if (msg.type === 'log') setLogs((prev) => [...prev.slice(-119), msg.payload]);
-        if (msg.type === 'status') {
-          setStatus(msg.payload);
-          setTpsHistory((prev) => [...prev.slice(-23), msg.payload.tps]);
+
+    const connect = () => {
+      if (disposed) return;
+      ws = new WebSocket(`${proto}//${window.location.host}/ws/console?token=${encodeURIComponent(adminToken)}`);
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'snapshot' && Array.isArray(msg.payload)) {
+            setLogs((prev) => {
+              const seen = new Set(prev.map((l) => `${l.ts}|${l.level}|${l.message}`));
+              const merged = [...msg.payload];
+              for (const item of prev) {
+                const key = `${item.ts}|${item.level}|${item.message}`;
+                if (!seen.has(key) || !msg.payload.some((m: LogEntry) => `${m.ts}|${m.level}|${m.message}` === key)) {
+                  merged.push(item);
+                }
+              }
+              return merged.slice(-120);
+            });
+          }
+          if (msg.type === 'log') setLogs((prev) => [...prev.slice(-119), msg.payload]);
+          if (msg.type === 'status') {
+            setStatus(msg.payload);
+            setTpsHistory((prev) => [...prev.slice(-23), msg.payload.tps]);
+          }
+        } catch {
+          // ignore malformed packets
         }
-      } catch {
-        // ignore malformed packets
-      }
+      };
+      ws.onclose = (ev) => {
+        if (disposed || ev.code === 1008) return;
+        timer = setTimeout(connect, 3000);
+      };
     };
-    return () => ws.close();
-  }, []);
+
+    connect();
+    return () => {
+      disposed = true;
+      if (timer) clearTimeout(timer);
+      ws?.close();
+    };
+  }, [adminToken]);
 
   const sendCommand = async (cmdToSend?: string) => {
     const val = (cmdToSend ?? command).trim();
     if (!val) return;
-    await fetch('/api/bridge/command', {
+    const res = await fetch('/api/bridge/command', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ command: val }),
     });
+    if (res.status === 401) {
+      showToast('请先登录管理员账号');
+      return;
+    }
     if (!cmdToSend) setCommand('');
   };
 
   const toggleModule = async (moduleId: string, enabled: boolean) => {
-    const res = await fetch('/api/bridge/modules/toggle', {
+    const raw = await fetch('/api/bridge/modules/toggle', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ moduleId, enabled }),
-    }).then((r) => r.json());
+    });
+    if (raw.status === 401) {
+      showToast('请先登录管理员账号');
+      return;
+    }
+    const res = await raw.json();
     setModules((prev) => prev.map((m) => (m.id === moduleId ? { ...m, enabled } : m)));
     showToast(res.syncedLive ? `已实时同步模块 ${moduleId}` : `已更新模块策略 ${moduleId}`);
   };
@@ -239,17 +328,29 @@ export default function App() {
   };
 
   const grantCoins = async (acc: Account, delta: number) => {
-    await fetch(`/api/accounts/${acc.uuid}`, {
+    const res = await fetch(`/api/accounts/${acc.uuid}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ starCoins: Math.max(0, acc.starCoins + delta) }),
     });
+    if (res.status === 401) {
+      showToast('请先登录管理员账号');
+      return;
+    }
     showToast(`${acc.username} 星币已调整 ${delta > 0 ? '+' : ''}${delta}`);
     loadAll();
   };
 
   const rescanManifests = async () => {
-    const res = await fetch('/api/distribution/mods/scan', { method: 'POST' }).then((r) => r.json());
+    const raw = await fetch('/api/distribution/mods/scan', {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+    if (raw.status === 401) {
+      showToast('请先登录管理员账号');
+      return;
+    }
+    const res = await raw.json();
     showToast(`已刷新产物: Hybrid ${res.hybridCount} / NeoForge ${res.neoforgeCount} / Fabric ${res.fabricCount}`);
     loadManifest(manifestLoader);
   };
@@ -257,10 +358,14 @@ export default function App() {
   const uploadModJar = async (file: File) => {
     const fd = new FormData();
     fd.append('file', file);
-    const res = await fetch('/api/distribution/mods/upload', { method: 'POST', body: fd });
+    const res = await fetch('/api/distribution/mods/upload', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: fd,
+    });
     const data = await res.json();
     if (!res.ok) {
-      showToast(`上传失败: ${data.error}`);
+      showToast(res.status === 401 ? '请先登录管理员账号' : `上传失败: ${data.error}`);
       return;
     }
     showToast(
@@ -270,7 +375,14 @@ export default function App() {
   };
 
   const deleteUploadedMod = async (modId: string) => {
-    const res = await fetch(`/api/distribution/mods/${encodeURIComponent(modId)}`, { method: 'DELETE' });
+    const res = await fetch(`/api/distribution/mods/${encodeURIComponent(modId)}`, {
+      method: 'DELETE',
+      headers: authHeaders(),
+    });
+    if (res.status === 401) {
+      showToast('请先登录管理员账号');
+      return;
+    }
     if (res.ok) {
       showToast(`已移除上传模组 ${modId}`);
       loadManifest(manifestLoader);
@@ -278,20 +390,33 @@ export default function App() {
   };
 
   const toggleManifestMod = async (modId: string, enabled: boolean) => {
-    await fetch('/api/distribution/mods/toggle', {
+    const res = await fetch('/api/distribution/mods/toggle', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ loader: manifestLoader, modId, enabled }),
     });
+    if (res.status === 401) {
+      showToast('请先登录管理员账号');
+      return;
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      showToast(`操作失败: ${data.error || res.status}`);
+      return;
+    }
     loadManifest(manifestLoader);
   };
 
   const saveBridgeConfig = async () => {
-    await fetch('/api/bridge/config', {
+    const res = await fetch('/api/bridge/config', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ bridgeUrl, ...(bridgeToken ? { bridgeToken } : {}) }),
     });
+    if (res.status === 401) {
+      showToast('请先登录管理员账号');
+      return;
+    }
     showToast('服务端桥接配置已保存');
     loadAll();
   };
@@ -379,7 +504,36 @@ export default function App() {
                 : `实时已连接 · ${status?.loader || ''} ${status?.minecraftVersion || ''}`}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {adminToken ? (
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="px-2 py-1 pixel-well font-pixel" style={{ color: 'var(--vh-accent)' }}>
+                  ADMIN: {adminUser}
+                </span>
+                <button onClick={adminLogout} className="pixel-btn px-2 py-1 text-xs">
+                  退出
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={adminLogin} className="flex items-center gap-1.5">
+                <input
+                  value={adminLoginName}
+                  onChange={(e) => setAdminLoginName(e.target.value)}
+                  placeholder="管理员"
+                  className="pixel-well px-2 py-1 text-xs w-24 outline-none"
+                />
+                <input
+                  type="password"
+                  value={adminLoginPass}
+                  onChange={(e) => setAdminLoginPass(e.target.value)}
+                  placeholder="密码"
+                  className="pixel-well px-2 py-1 text-xs w-24 outline-none"
+                />
+                <button type="submit" className="pixel-btn-accent px-2.5 py-1 text-xs">
+                  登录
+                </button>
+              </form>
+            )}
             <span
               className="px-2.5 py-1 text-xs font-pixel border-2 border-[#0c0907]"
               style={{
@@ -822,12 +976,21 @@ export default function App() {
                             <a href={mod.downloadUrl} className="pixel-btn px-2.5 py-1.5 text-xs">
                               下载 JAR
                             </a>
-                            <button
-                              onClick={() => toggleManifestMod(mod.id, !mod.enabled)}
-                              className={`px-2.5 py-1.5 text-xs ${mod.enabled ? 'pixel-btn-accent' : 'pixel-btn'}`}
-                            >
-                              {mod.enabled ? '已启用分发' : '已停用'}
-                            </button>
+                            {!mod.required ? (
+                              <button
+                                onClick={() => toggleManifestMod(mod.id, !mod.enabled)}
+                                className={`px-2.5 py-1.5 text-xs ${mod.enabled ? 'pixel-btn-accent' : 'pixel-btn'}`}
+                              >
+                                {mod.enabled ? '已启用分发' : '已停用'}
+                              </button>
+                            ) : (
+                              <span
+                                className="px-2.5 py-1.5 text-xs font-pixel border border-black bg-black/30"
+                                style={{ color: 'var(--vh-muted)' }}
+                              >
+                                必需组件
+                              </span>
+                            )}
                             {mod.uploaded && (
                               <button
                                 onClick={() => deleteUploadedMod(mod.id)}

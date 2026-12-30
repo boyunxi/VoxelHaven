@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import cors from 'cors';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import { WebSocket, WebSocketServer } from 'ws';
 import { inspectModJar } from './jarInspect.js';
@@ -17,6 +17,7 @@ import {
   scanHybridMods,
   scanLoaderMods,
   TEXTURES_DIR,
+  verifyPassword,
   type LoaderType,
 } from './store.js';
 import { yggdrasilRouter } from './yggdrasil.js';
@@ -26,7 +27,25 @@ ensureDirs();
 ensureRsaKeys();
 
 const app = express();
-app.use(cors());
+const allowedOrigins = (
+  process.env.PANEL_ALLOWED_ORIGIN ||
+  'http://127.0.0.1:3800,http://localhost:3800,http://127.0.0.1:5173,http://localhost:5173'
+)
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin(origin, cb) {
+      if (!origin || allowedOrigins.includes(origin)) {
+        cb(null, true);
+        return;
+      }
+      cb(null, false);
+    },
+  }),
+);
 app.use(express.json({ limit: '5mb' }));
 
 // Static textures for skins & capes
@@ -47,11 +66,82 @@ const modUpload = multer({
   limits: { fileSize: 50 * 1024 * 1024 },
 });
 
-function normalizeLoaderType(raw: unknown): LoaderType {
-  if (raw === 'fabric') return 'fabric';
-  if (raw === 'neoforge') return 'neoforge';
-  return 'hybrid';
+function isLoaderType(raw: unknown): raw is LoaderType {
+  return raw === 'hybrid' || raw === 'fabric' || raw === 'neoforge';
 }
+
+function extractBearerToken(req: Pick<http.IncomingMessage, 'headers'>): string {
+  const header = req.headers.authorization;
+  if (typeof header !== 'string') return '';
+  const m = header.match(/^Bearer\s+(.+)$/i);
+  return m ? m[1].trim() : '';
+}
+
+function findAdminAccountByToken(token: string) {
+  if (!token) return null;
+  const store = getStore();
+  const tok = store.tokens.find((t) => t.valid && t.accessToken === token);
+  if (!tok) return null;
+  const acc = store.accounts.find((a) => a.id === tok.accountId && a.role === 'admin');
+  return acc ?? null;
+}
+
+function isAdminToken(token: string): boolean {
+  return findAdminAccountByToken(token) !== null;
+}
+
+function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  if (!token || !isAdminToken(token)) {
+    res.status(401).json({ error: 'Admin token required' });
+    return;
+  }
+  next();
+}
+
+// --- Admin Auth APIs ---
+app.post('/api/admin/login', (req: Request, res: Response) => {
+  const { username, password } = req.body ?? {};
+  if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password) {
+    res.status(400).json({ error: '请输入管理员用户名与密码' });
+    return;
+  }
+  const store = getStore();
+  const acc = store.accounts.find(
+    (a) => a.role === 'admin' && a.username.toLowerCase() === username.trim().toLowerCase(),
+  );
+  if (!acc || !verifyPassword(password, acc.passwordHash, acc.passwordSalt)) {
+    res.status(401).json({ error: '管理员账号或密码错误' });
+    return;
+  }
+  const accessToken = crypto.randomBytes(32).toString('hex');
+  store.tokens.push({
+    accessToken,
+    clientToken: 'voxelhaven-web-panel',
+    accountId: acc.id,
+    uuidNoDash: acc.uuidNoDash,
+    createdAt: Date.now(),
+    valid: true,
+  });
+  saveStore(store);
+  res.json({
+    ok: true,
+    token: accessToken,
+    account: {
+      username: acc.username,
+      role: acc.role,
+      title: acc.title,
+    },
+  });
+});
+
+app.get('/api/admin/me', requireAdmin, (req: Request, res: Response) => {
+  const acc = findAdminAccountByToken(extractBearerToken(req));
+  res.json({
+    ok: true,
+    account: acc ? { username: acc.username, role: acc.role, title: acc.title } : null,
+  });
+});
 
 // Simulated demo console logs when live MC server bridge is offline
 const demoLogs: Array<{ ts: string; level: string; message: string }> = [
@@ -173,7 +263,7 @@ app.get('/api/bridge/modules', async (_req: Request, res: Response) => {
   });
 });
 
-app.post('/api/bridge/modules/toggle', async (req: Request, res: Response) => {
+app.post('/api/bridge/modules/toggle', requireAdmin, async (req: Request, res: Response) => {
   const { moduleId, enabled } = req.body ?? {};
   const store = getStore();
   if (store.modulePolicy[moduleId]) {
@@ -190,7 +280,7 @@ app.post('/api/bridge/modules/toggle', async (req: Request, res: Response) => {
   res.json({ ok: true, syncedLive: live.ok, moduleId, enabled: Boolean(enabled) });
 });
 
-app.post('/api/bridge/command', async (req: Request, res: Response) => {
+app.post('/api/bridge/command', requireAdmin, async (req: Request, res: Response) => {
   const command = String(req.body?.command || '').trim();
   if (!command) {
     res.status(400).json({ error: 'Command is required' });
@@ -225,7 +315,7 @@ app.get('/api/bridge/logs', async (_req: Request, res: Response) => {
   res.json({ demoMode: true, logs: demoLogs.slice(-120) });
 });
 
-app.post('/api/bridge/config', (req: Request, res: Response) => {
+app.post('/api/bridge/config', requireAdmin, (req: Request, res: Response) => {
   const { bridgeUrl, bridgeToken, defaultServerAddress } = req.body ?? {};
   const store = getStore();
   if (bridgeUrl) store.bridgeUrl = String(bridgeUrl).replace(/\/$/, '');
@@ -313,7 +403,7 @@ app.post('/api/accounts/register', (req: Request, res: Response) => {
   });
 });
 
-app.patch('/api/accounts/:uuid', (req: Request, res: Response) => {
+app.patch('/api/accounts/:uuid', requireAdmin, (req: Request, res: Response) => {
   const store = getStore();
   const target = String(req.params.uuid).replaceAll('-', '').toLowerCase();
   const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === target);
@@ -372,7 +462,11 @@ app.post('/api/accounts/:uuid/cape', upload.single('file'), (req: Request, res: 
 
 // --- Distribution Manifest Center ---
 app.get('/api/distribution/manifest/:loader', (req: Request, res: Response) => {
-  const loader = normalizeLoaderType(req.params.loader);
+  if (!isLoaderType(req.params.loader)) {
+    res.status(400).json({ error: '非法 loader，仅支持 hybrid / neoforge / fabric' });
+    return;
+  }
+  const loader = req.params.loader;
   const store = getStore();
   const manifest = store.manifests[loader];
   const baseUrl = `${req.protocol}://${req.get('host')}`;
@@ -387,7 +481,7 @@ app.get('/api/distribution/manifest/:loader', (req: Request, res: Response) => {
   });
 });
 
-app.post('/api/distribution/mods/scan', (_req: Request, res: Response) => {
+app.post('/api/distribution/mods/scan', requireAdmin, (_req: Request, res: Response) => {
   const store = getStore();
   const now = new Date().toISOString();
   store.manifests.hybrid.mods = scanHybridMods(store.manifests.hybrid.mods);
@@ -406,7 +500,7 @@ app.post('/api/distribution/mods/scan', (_req: Request, res: Response) => {
   });
 });
 
-app.post('/api/distribution/mods/upload', modUpload.single('file'), (req: Request, res: Response) => {
+app.post('/api/distribution/mods/upload', requireAdmin, modUpload.single('file'), (req: Request, res: Response) => {
   if (!req.file) {
     res.status(400).json({ error: '请上传 .jar 模组文件' });
     return;
@@ -426,10 +520,20 @@ app.post('/api/distribution/mods/upload', modUpload.single('file'), (req: Reques
     return;
   }
 
+  const store = getStore();
+  const builtinConflict = [
+    ...store.manifests.hybrid.mods,
+    ...store.manifests.fabric.mods,
+    ...store.manifests.neoforge.mods,
+  ].some((m) => !m.uploaded && m.fileName === safeName);
+  if (builtinConflict) {
+    res.status(409).json({ error: `文件名 ${safeName} 与内置核心组件冲突，请重命名后再上传` });
+    return;
+  }
+
   fs.mkdirSync(MODS_UPLOAD_DIR, { recursive: true });
   fs.writeFileSync(path.join(MODS_UPLOAD_DIR, safeName), req.file.buffer);
 
-  const store = getStore();
   const now = new Date().toISOString();
   store.manifests.hybrid.mods = scanHybridMods(store.manifests.hybrid.mods);
   store.manifests.hybrid.updatedAt = now;
@@ -447,7 +551,7 @@ app.post('/api/distribution/mods/upload', modUpload.single('file'), (req: Reques
   });
 });
 
-app.delete('/api/distribution/mods/:modId', (req: Request, res: Response) => {
+app.delete('/api/distribution/mods/:modId', requireAdmin, (req: Request, res: Response) => {
   const modId = String(req.params.modId);
   const store = getStore();
   const target = store.manifests.hybrid.mods.find((m) => m.id === modId && m.uploaded);
@@ -469,17 +573,28 @@ app.delete('/api/distribution/mods/:modId', (req: Request, res: Response) => {
   res.json({ ok: true, deleted: modId, fileName: target.fileName });
 });
 
-app.post('/api/distribution/mods/toggle', (req: Request, res: Response) => {
+app.post('/api/distribution/mods/toggle', requireAdmin, (req: Request, res: Response) => {
   const { loader, modId, enabled } = req.body ?? {};
-  const targetLoader = normalizeLoaderType(loader);
+  if (!isLoaderType(loader)) {
+    res.status(400).json({ error: '非法 loader，仅支持 hybrid / neoforge / fabric' });
+    return;
+  }
   const store = getStore();
-  const mod = store.manifests[targetLoader].mods.find((m) => m.id === modId);
+  const mod = store.manifests[loader].mods.find((m) => m.id === modId);
   if (!mod) {
     res.status(404).json({ error: '未找到指定模组条目' });
     return;
   }
-  mod.enabled = Boolean(enabled);
-  store.manifests[targetLoader].updatedAt = new Date().toISOString();
+  if (mod.required) {
+    res.status(400).json({ error: '核心运行时模组不可停用分发' });
+    return;
+  }
+  if (typeof enabled !== 'boolean') {
+    res.status(400).json({ error: 'enabled 必须为布尔值' });
+    return;
+  }
+  mod.enabled = enabled;
+  store.manifests[loader].updatedAt = new Date().toISOString();
   saveStore(store);
   res.json({ ok: true, modId, enabled: mod.enabled });
 });
@@ -521,7 +636,26 @@ function broadcastConsole(entry: { ts: string; level: string; message: string })
   }
 }
 
-wss.on('connection', async (ws) => {
+wss.on('connection', async (ws, req) => {
+  const origin = req.headers.origin;
+  if (origin && !allowedOrigins.includes(origin)) {
+    ws.close(1008, 'Origin not allowed');
+    return;
+  }
+  let token = extractBearerToken(req);
+  if (!token) {
+    try {
+      const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      token = parsedUrl.searchParams.get('token') || '';
+    } catch {
+      token = '';
+    }
+  }
+  if (!token || !isAdminToken(token)) {
+    ws.close(1008, 'Admin token required');
+    return;
+  }
+
   const [liveLogs, liveStatus] = await Promise.all([
     bridgeFetch('/api/logs'),
     bridgeFetch('/api/status'),
