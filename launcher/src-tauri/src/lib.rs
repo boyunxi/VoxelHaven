@@ -17,10 +17,16 @@ use voxelhaven_launcher_core::runtime::{
     prepare_runtime, BootstrapProgress, PreparedRuntime, RuntimePrepareOptions,
 };
 use voxelhaven_launcher_core::state::{
-    apply_state_patch, default_instance_dir, default_runtime_dir, load_state, save_state,
-    LauncherState, LauncherStatePatch,
+    apply_state_patch, default_instance_dir, default_runtime_dir, load_state,
+    resolve_effective_server_address, save_state, LauncherState, LauncherStatePatch,
 };
-use voxelhaven_launcher_core::yggdrasil::{create_offline_profile, login_yggdrasil, AuthProfile};
+use voxelhaven_launcher_core::yggdrasil::{
+    buy_cosmetic as core_buy_cosmetic, create_offline_profile, ensure_profile_matches_panel,
+    equip_cosmetic as core_equip_cosmetic, fetch_player_profile as core_fetch_player_profile,
+    fetch_shop_catalog as core_fetch_shop_catalog, login_yggdrasil,
+    register_account as core_register_account, update_player_profile as core_update_player_profile,
+    AuthProfile, CosmeticsCatalog,
+};
 
 const MAX_LOG_LINES: usize = 800;
 
@@ -305,6 +311,121 @@ async fn login_account(
 }
 
 #[tauri::command]
+async fn register_account(
+    username: Option<String>,
+    display_name: Option<String>,
+    password: String,
+) -> Result<AuthProfile, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut state = load_state();
+        let profile = core_register_account(
+            &state.panel_url,
+            username.as_deref(),
+            display_name.as_deref(),
+            &password,
+        )?;
+        state.profile = profile;
+        save_state(&state)?;
+        Ok(state.redacted().profile)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn refresh_player_profile() -> Result<AuthProfile, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut state = load_state();
+        if state.profile.mode != "yggdrasil" {
+            return Ok(state.redacted().profile);
+        }
+        ensure_profile_matches_panel(&state.panel_url, &state.profile)?;
+        let updated = core_fetch_player_profile(&state.panel_url, &state.profile)?;
+        state.profile = updated;
+        save_state(&state)?;
+        Ok(state.redacted().profile)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn update_player_profile(
+    display_name: Option<String>,
+    title: Option<String>,
+) -> Result<AuthProfile, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut state = load_state();
+        if state.profile.mode != "yggdrasil" {
+            return Err("请先使用外置账号登录".to_string());
+        }
+        let updated = core_update_player_profile(
+            &state.panel_url,
+            &state.profile,
+            display_name.as_deref(),
+            title.as_deref(),
+        )?;
+        state.profile = updated;
+        save_state(&state)?;
+        Ok(state.redacted().profile)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn fetch_shop_catalog() -> Result<CosmeticsCatalog, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let state = load_state();
+        core_fetch_shop_catalog(&state.panel_url)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn buy_cosmetic(item_id: String, auto_equip: Option<bool>) -> Result<AuthProfile, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut state = load_state();
+        if state.profile.mode != "yggdrasil" {
+            return Err("请先使用外置账号登录后再购买装扮".to_string());
+        }
+        let updated = core_buy_cosmetic(
+            &state.panel_url,
+            &state.profile,
+            &item_id,
+            auto_equip.unwrap_or(true),
+        )?;
+        state.profile = updated;
+        save_state(&state)?;
+        Ok(state.redacted().profile)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn equip_cosmetic(item_type: String, item_id: Option<String>) -> Result<AuthProfile, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut state = load_state();
+        if state.profile.mode != "yggdrasil" {
+            return Err("请先使用外置账号登录后再装备装扮".to_string());
+        }
+        let updated = core_equip_cosmetic(
+            &state.panel_url,
+            &state.profile,
+            &item_type,
+            item_id.as_deref(),
+        )?;
+        state.profile = updated;
+        save_state(&state)?;
+        Ok(state.redacted().profile)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
 async fn prepare_and_sync(
     app: AppHandle,
     loader: String,
@@ -314,16 +435,7 @@ async fn prepare_and_sync(
         let (state, manifest, report, prepared) =
             run_prepare_pipeline(&app, None, &loader, selected_optional_ids.as_deref())?;
         let instance_dir = default_instance_dir(&loader);
-        let server_addr = if state.auto_connect {
-            let addr = if state.server_address.trim().is_empty() {
-                manifest.default_server_address.as_str()
-            } else {
-                state.server_address.as_str()
-            };
-            Some(addr)
-        } else {
-            None
-        };
+        let server_addr = resolve_effective_server_address(&state, &manifest.default_server_address);
         let built = build_launch_command(LaunchSpec {
             loader: &loader,
             minecraft_version: &manifest.minecraft_version,
@@ -365,16 +477,7 @@ async fn one_click_launch(
             run_prepare_pipeline(&app, Some(&ps), &loader, selected_optional_ids.as_deref())?;
 
         let instance_dir = default_instance_dir(&loader);
-        let server_addr = if state.auto_connect {
-            let addr = if state.server_address.trim().is_empty() {
-                manifest.default_server_address.as_str()
-            } else {
-                state.server_address.as_str()
-            };
-            Some(addr)
-        } else {
-            None
-        };
+        let server_addr = resolve_effective_server_address(&state, &manifest.default_server_address);
 
         let spec = LaunchSpec {
             loader: &loader,
@@ -594,6 +697,12 @@ pub fn run() {
             detect_java_runtimes,
             fetch_manifest,
             login_account,
+            register_account,
+            refresh_player_profile,
+            update_player_profile,
+            fetch_shop_catalog,
+            buy_cosmetic,
+            equip_cosmetic,
             prepare_and_sync,
             one_click_launch,
             launch_game,

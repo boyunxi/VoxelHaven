@@ -41,6 +41,16 @@ public class NeoForgePlatformHelper implements IPlatformHelper {
     }
 
     @Override
+    public Path getGameDir() {
+        return FMLPaths.GAMEDIR.get();
+    }
+
+    @Override
+    public Path getModsDir() {
+        return FMLPaths.MODSDIR.get();
+    }
+
+    @Override
     public Collection<String> getLoadedModIds() {
         return ModList.get().getMods().stream()
                 .map(IModInfo::getModId)

@@ -37,6 +37,8 @@ pub struct ManifestMod {
     pub category: Option<String>,
     #[serde(default)]
     pub mod_loader: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
     pub description: String,
     pub download_url: String,
 }

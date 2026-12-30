@@ -3,6 +3,10 @@
   "minVersion": "0.8",
   "package": "com.voxelhaven.fabric.mixin",
   "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "PlayerNameMixin",
+    "ServerPlayerTabMixin"
+  ],
   "client": [
     "MinecraftScreenMixin"
   ],

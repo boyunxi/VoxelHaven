@@ -34,6 +34,11 @@ public class FabricPlatformHelper implements IPlatformHelper {
     }
 
     @Override
+    public Path getGameDir() {
+        return FabricLoader.getInstance().getGameDir();
+    }
+
+    @Override
     public Collection<String> getLoadedModIds() {
         return FabricLoader.getInstance().getAllMods().stream()
                 .map(mod -> mod.getMetadata().getId())

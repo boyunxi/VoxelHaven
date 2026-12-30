@@ -36,14 +36,36 @@ public class RealmDataStore {
     public static class PlayerRecord {
         public String uuid;
         public String name;
+        public String displayName;
         public int starCoins;
         public String title;
+        public String titleColor = "b";
+        public String equippedTitleId;
+        public List<String> ownedCosmetics = new ArrayList<>();
+        public String equippedCapeId;
+        public String equippedTrailId;
+        public long syncedVersion = 0;
+        public String lastCheckinDate;
+        public int checkinStreak;
         public String homeDim;
         public int homeX;
         public int homeY;
         public int homeZ;
         public boolean hasHome;
         public long lastSeenEpochMs;
+    }
+
+    public static class PendingSyncOp {
+        public String opId;
+        public String playerUuid;
+        public String kind; // "delta_coins" | "buy" | "equip" | "title" | "nick"
+        public int deltaCoins;
+        public int costCoins;
+        public String itemId;
+        public String itemType;
+        public String textValue;
+        public String colorValue;
+        public long createdAtEpochMs;
     }
 
     public static class WaystoneRecord {
@@ -71,6 +93,7 @@ public class RealmDataStore {
         public Map<String, PlayerRecord> players = new LinkedHashMap<>();
         public Map<String, WaystoneRecord> waystones = new LinkedHashMap<>();
         public Map<String, GraveRecord> graves = new LinkedHashMap<>();
+        public List<PendingSyncOp> pendingSyncOps = new ArrayList<>();
     }
 
     private final Path filePath;
@@ -90,6 +113,7 @@ public class RealmDataStore {
                     if (loaded.players == null) loaded.players = new LinkedHashMap<>();
                     if (loaded.waystones == null) loaded.waystones = new LinkedHashMap<>();
                     if (loaded.graves == null) loaded.graves = new LinkedHashMap<>();
+                    if (loaded.pendingSyncOps == null) loaded.pendingSyncOps = new ArrayList<>();
                     this.state = loaded;
                 }
             } catch (Exception e) {
@@ -118,14 +142,104 @@ public class RealmDataStore {
             rec = new PlayerRecord();
             rec.uuid = key;
             rec.name = player.getGameProfile().getName();
+            rec.displayName = rec.name;
             rec.starCoins = VoxelHavenConfig.get().startingCoins;
             rec.title = "初来乍到";
+            rec.titleColor = "b";
+            rec.ownedCosmetics = new ArrayList<>();
             rec.lastSeenEpochMs = System.currentTimeMillis();
             state.players.put(key, rec);
             save();
         } else {
             rec.name = player.getGameProfile().getName();
+            if (rec.displayName == null || rec.displayName.isBlank()) {
+                rec.displayName = rec.name;
+            }
+            if (rec.titleColor == null || rec.titleColor.isBlank()) {
+                rec.titleColor = "b";
+            }
+            if (rec.ownedCosmetics == null) {
+                rec.ownedCosmetics = new ArrayList<>();
+            }
             rec.lastSeenEpochMs = System.currentTimeMillis();
+        }
+        return rec;
+    }
+
+    public synchronized boolean isDisplayNameTaken(String candidate, UUID excludeUuid) {
+        if (candidate == null || candidate.isBlank()) {
+            return false;
+        }
+        String needle = candidate.trim().toLowerCase();
+        String exclude = excludeUuid != null ? excludeUuid.toString() : "";
+        for (PlayerRecord rec : state.players.values()) {
+            if (rec.uuid != null && rec.uuid.equals(exclude)) continue;
+            if (rec.name != null && rec.name.toLowerCase().equals(needle)) {
+                return true;
+            }
+            if (rec.displayName != null && !rec.displayName.isBlank()
+                    && rec.displayName.toLowerCase().equals(needle)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public synchronized void enqueueSyncOp(PendingSyncOp op) {
+        if (state.pendingSyncOps == null) {
+            state.pendingSyncOps = new ArrayList<>();
+        }
+        state.pendingSyncOps.add(op);
+        save();
+    }
+
+    public synchronized List<PendingSyncOp> peekPendingOps() {
+        if (state.pendingSyncOps == null || state.pendingSyncOps.isEmpty()) {
+            return List.of();
+        }
+        return new ArrayList<>(state.pendingSyncOps);
+    }
+
+    public synchronized void removePendingOp(String opId) {
+        if (state.pendingSyncOps == null) return;
+        if (state.pendingSyncOps.removeIf(op -> opId.equals(op.opId))) {
+            save();
+        }
+    }
+
+    public synchronized boolean hasPendingOpsFor(String playerUuid) {
+        if (state.pendingSyncOps == null || playerUuid == null) return false;
+        for (PendingSyncOp op : state.pendingSyncOps) {
+            if (playerUuid.equalsIgnoreCase(op.playerUuid)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public synchronized boolean hasAnyPendingOps() {
+        return state.pendingSyncOps != null && !state.pendingSyncOps.isEmpty();
+    }
+
+    public synchronized PlayerRecord getOrCreateByUuid(String uuid, String fallbackName) {
+        PlayerRecord rec = state.players.get(uuid);
+        if (rec == null) {
+            rec = new PlayerRecord();
+            rec.uuid = uuid;
+            rec.name = fallbackName != null ? fallbackName : uuid;
+            rec.displayName = rec.name;
+            rec.starCoins = VoxelHavenConfig.get().startingCoins;
+            rec.title = "初来乍到";
+            rec.titleColor = "b";
+            rec.ownedCosmetics = new ArrayList<>();
+            rec.lastSeenEpochMs = System.currentTimeMillis();
+            state.players.put(uuid, rec);
+        }
+        if (rec.ownedCosmetics == null) {
+            rec.ownedCosmetics = new ArrayList<>();
+        }
+        if (rec.titleColor == null || rec.titleColor.isBlank()) {
+            rec.titleColor = "b";
         }
         return rec;
     }

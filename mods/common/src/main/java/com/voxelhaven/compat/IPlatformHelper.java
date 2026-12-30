@@ -14,6 +14,15 @@ public interface IPlatformHelper {
 
     Path getConfigDir();
 
+    default Path getGameDir() {
+        Path cfg = getConfigDir();
+        return cfg != null && cfg.getParent() != null ? cfg.getParent() : Path.of(".");
+    }
+
+    default Path getModsDir() {
+        return getGameDir().resolve("mods");
+    }
+
     Collection<String> getLoadedModIds();
 
     default boolean isHybridMode() {

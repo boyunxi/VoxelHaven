@@ -18,17 +18,152 @@ export type LoaderType = 'hybrid' | 'fabric' | 'neoforge';
 export interface AccountRecord {
   id: string;
   username: string;
+  displayName?: string;
   passwordHash: string;
   passwordSalt: string;
   uuid: string; // dashed UUID
   uuidNoDash: string;
   role: 'admin' | 'player';
   title: string;
+  titleColor?: string;
+  equippedTitleId?: string | null;
   starCoins: number;
   skinHash?: string;
   skinModel?: 'default' | 'slim';
   capeHash?: string;
+  ownedCosmetics?: string[];
+  equippedCapeId?: string | null;
+  equippedTrailId?: string | null;
+  version?: number;
+  processedOpIds?: string[];
   createdAt: string;
+}
+
+export function findIdentityConflict(
+  store: StoreState,
+  candidate: string,
+  excludeAccountId?: string,
+): AccountRecord | undefined {
+  const needle = candidate.trim().toLowerCase();
+  if (!needle) return undefined;
+  return store.accounts.find((a) => {
+    if (excludeAccountId && a.id === excludeAccountId) return false;
+    return (
+      a.username.toLowerCase() === needle ||
+      (a.displayName && a.displayName.toLowerCase() === needle)
+    );
+  });
+}
+
+export interface ServerPersonalizationConfig {
+  welcomeTitle: string;
+  welcomeSubtitle: string;
+  tabHeader: string;
+  tabFooter: string;
+  chatFormatEnabled: boolean;
+  dailyCheckinBaseCoins: number;
+  nickChangeCostCoins: number;
+  excludedClientMods: string[];
+}
+
+export function defaultPersonalization(): ServerPersonalizationConfig {
+  return {
+    welcomeTitle: '§6✦ 体素秘境 VoxelHaven',
+    welcomeSubtitle: '§7欢迎回来，§e{name} §7· 当前星币 §6{coins}',
+    tabHeader: '§6✦ §lVoxelHaven · 体素秘境 §6✦\n§7玩家: §e{name} §7| 星币: §6{coins}',
+    tabFooter: '§7在线: §a{online}/{max} §7| TPS: §b{tps} §7| 输入 §e/vh shop §7打开商城',
+    chatFormatEnabled: true,
+    dailyCheckinBaseCoins: 30,
+    nickChangeCostCoins: 0,
+    excludedClientMods: [],
+  };
+}
+
+export function validateChineseDisplayName(raw: string): { ok: true; value: string } | { ok: false; error: string } {
+  const clean = raw.trim();
+  if (!clean) {
+    return { ok: false, error: '中文昵称不能为空' };
+  }
+  if (clean.length > 16) {
+    return { ok: false, error: '昵称长度需在 1–16 个字符之间' };
+  }
+  if (clean.includes('§') || /[\u0000-\u001f\u007f\s]/.test(clean)) {
+    return { ok: false, error: '昵称不能包含空白字符、控制符或 § 格式符' };
+  }
+  if (!/^[\u4e00-\u9fa5\u3400-\u4dbfa-zA-Z0-9_\-·]+$/.test(clean)) {
+    return { ok: false, error: '昵称仅支持中文、字母、数字、下划线、短横线或间隔号 ·' };
+  }
+  return { ok: true, value: clean };
+}
+
+export function deriveProtocolUsername(
+  preferredUsername: string | undefined,
+  displayName: string | undefined,
+  existingUsernames: Set<string>,
+): { ok: true; username: string } | { ok: false; error: string } {
+  const pref = String(preferredUsername || '').trim();
+  if (pref) {
+    if (!/^[a-zA-Z0-9_]{3,16}$/.test(pref)) {
+      return { ok: false, error: '英文游戏 ID 需为 3–16 位字母、数字或下划线（可留空仅填中文昵称）' };
+    }
+    if (existingUsernames.has(pref.toLowerCase())) {
+      return { ok: false, error: '该英文游戏 ID 已被注册' };
+    }
+    return { ok: true, username: pref };
+  }
+  const seed = String(displayName || '').trim();
+  if (!seed) {
+    return { ok: false, error: '请至少填写中文昵称或英文游戏 ID' };
+  }
+  for (let salt = 0; salt < 100; salt++) {
+    const hash = crypto
+      .createHash('sha256')
+      .update(salt === 0 ? seed : `${seed}:${salt}`)
+      .digest('hex')
+      .slice(0, 8);
+    const candidate = `vh_${hash}`;
+    if (!existingUsernames.has(candidate.toLowerCase())) {
+      return { ok: true, username: candidate };
+    }
+  }
+  return { ok: false, error: '生成协议 ID 失败，请手动指定英文游戏 ID' };
+}
+
+export function normalizeAccountDefaults(acc: AccountRecord): boolean {
+  let dirty = false;
+  if (!acc.displayName || !acc.displayName.trim()) {
+    acc.displayName = acc.username;
+    dirty = true;
+  }
+  if (!acc.titleColor) {
+    acc.titleColor = 'b';
+    dirty = true;
+  }
+  if (!Array.isArray(acc.ownedCosmetics)) {
+    acc.ownedCosmetics = [];
+    dirty = true;
+  }
+  if (acc.equippedCapeId === undefined) {
+    acc.equippedCapeId = null;
+    dirty = true;
+  }
+  if (acc.equippedTrailId === undefined) {
+    acc.equippedTrailId = null;
+    dirty = true;
+  }
+  if (acc.equippedTitleId === undefined) {
+    acc.equippedTitleId = null;
+    dirty = true;
+  }
+  if (typeof acc.version !== 'number' || !Number.isFinite(acc.version) || acc.version < 1) {
+    acc.version = 1;
+    dirty = true;
+  }
+  if (!Array.isArray(acc.processedOpIds)) {
+    acc.processedOpIds = [];
+    dirty = true;
+  }
+  return dirty;
 }
 
 export interface TokenRecord {
@@ -75,6 +210,8 @@ export interface StoreState {
   accounts: AccountRecord[];
   tokens: TokenRecord[];
   modulePolicy: Record<string, { name: string; description: string; enabled: boolean }>;
+  personalization?: ServerPersonalizationConfig;
+  personalizationPendingSync?: boolean;
   manifests: Record<LoaderType, LoaderManifest>;
 }
 
@@ -351,18 +488,24 @@ function createInitialStore(): StoreState {
       {
         id: crypto.randomUUID(),
         username: 'SteveAdmin',
+        displayName: '秘境管理员',
         passwordHash: adminPw.hash,
         passwordSalt: adminPw.salt,
         uuid: adminUuid,
         uuidNoDash: adminUuid.replaceAll('-', ''),
         role: 'admin',
         title: '秘境守护者',
+        titleColor: '6',
         starCoins: 888,
         skinModel: 'default',
+        ownedCosmetics: [],
+        equippedCapeId: null,
+        equippedTrailId: null,
         createdAt: now,
       },
     ],
     tokens: [],
+    personalization: defaultPersonalization(),
     modulePolicy: {
       vein_miner: {
         name: '连锁采集 / 快速砍树',
@@ -436,6 +579,22 @@ export function getStore(): StoreState {
         new Date().toISOString(),
       );
       dirty = true;
+    }
+    if (!parsed.personalization) {
+      parsed.personalization = defaultPersonalization();
+      dirty = true;
+    } else {
+      const defaults = defaultPersonalization();
+      parsed.personalization = { ...defaults, ...parsed.personalization };
+      if (!Array.isArray(parsed.personalization.excludedClientMods)) {
+        parsed.personalization.excludedClientMods = [];
+        dirty = true;
+      }
+    }
+    for (const acc of parsed.accounts) {
+      if (normalizeAccountDefaults(acc)) {
+        dirty = true;
+      }
     }
     if (dirty) {
       saveStore(parsed);

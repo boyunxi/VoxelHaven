@@ -7,9 +7,13 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import multer from 'multer';
 import { WebSocket, WebSocketServer } from 'ws';
 import { inspectModJar } from './jarInspect.js';
+import { ensureBuiltinCapeTextures, findCosmeticItem, getCosmeticsCatalog } from './cosmetics.js';
 import {
+  defaultPersonalization,
+  deriveProtocolUsername,
   ensureDirs,
   ensureRsaKeys,
+  findIdentityConflict,
   getStore,
   hashPassword,
   MODS_UPLOAD_DIR,
@@ -17,14 +21,17 @@ import {
   scanHybridMods,
   scanLoaderMods,
   TEXTURES_DIR,
+  validateChineseDisplayName,
   verifyPassword,
+  type AccountRecord,
   type LoaderType,
 } from './store.js';
-import { yggdrasilRouter } from './yggdrasil.js';
+import { serializeVoxelHavenAccount, yggdrasilRouter } from './yggdrasil.js';
 
 const PORT = Number(process.env.PORT || 3800);
 ensureDirs();
 ensureRsaKeys();
+ensureBuiltinCapeTextures(TEXTURES_DIR);
 
 const app = express();
 const allowedOrigins = (
@@ -90,6 +97,14 @@ function isAdminToken(token: string): boolean {
   return findAdminAccountByToken(token) !== null;
 }
 
+function findPlayerAccountByToken(token: string): AccountRecord | null {
+  if (!token) return null;
+  const store = getStore();
+  const tok = store.tokens.find((t) => t.valid && t.accessToken === token);
+  if (!tok) return null;
+  return store.accounts.find((a) => a.id === tok.accountId) ?? null;
+}
+
 function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   const token = extractBearerToken(req);
   if (!token || !isAdminToken(token)) {
@@ -97,6 +112,82 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
     return;
   }
   next();
+}
+
+function requirePlayer(req: Request, res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  if (!token || !findPlayerAccountByToken(token)) {
+    res.status(401).json({ error: 'Valid player token required' });
+    return;
+  }
+  next();
+}
+
+function requireBridgeToken(req: Request, res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  const store = getStore();
+  if (!token || token !== store.bridgeToken) {
+    res.status(401).json({ error: 'Bridge token required' });
+    return;
+  }
+  next();
+}
+
+function getBaseUrl(req: Request): string {
+  return `${req.protocol}://${req.get('host')}`;
+}
+
+function bumpAccountVersion(acc: AccountRecord): void {
+  acc.version = (acc.version || 1) + 1;
+}
+
+function getEffectiveNickChangeCost(): number {
+  const store = getStore();
+  return Math.max(0, Math.round(store.personalization?.nickChangeCostCoins ?? 0));
+}
+
+let syncingPendingPersonalization = false;
+async function syncPendingPersonalizationIfNeeded(): Promise<boolean> {
+  const store = getStore();
+  if (!store.personalizationPendingSync || syncingPendingPersonalization) {
+    return !store.personalizationPendingSync;
+  }
+  syncingPendingPersonalization = true;
+  try {
+    const payload = store.personalization ?? defaultPersonalization();
+    const live = await bridgeFetch('/api/personalization', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (live.ok) {
+      store.personalizationPendingSync = false;
+      saveStore(store);
+      return true;
+    }
+    return false;
+  } finally {
+    syncingPendingPersonalization = false;
+  }
+}
+
+async function pushAccountSyncToServer(acc: AccountRecord): Promise<boolean> {
+  const res = await bridgeFetch('/api/player/sync-account', {
+    method: 'POST',
+    body: JSON.stringify({
+      uuid: acc.uuid,
+      username: acc.username,
+      displayName: acc.displayName || acc.username,
+      title: acc.title,
+      titleColor: acc.titleColor || 'b',
+      equippedTitleId: acc.equippedTitleId || null,
+      starCoins: acc.starCoins,
+      ownedCosmetics: acc.ownedCosmetics || [],
+      equippedCapeId: acc.equippedCapeId || null,
+      equippedTrailId: acc.equippedTrailId || null,
+      version: acc.version || 1,
+    }),
+  });
+  return res.ok;
 }
 
 // --- Admin Auth APIs ---
@@ -209,6 +300,7 @@ function getDemoStatus() {
 
 // --- Bridge APIs ---
 app.get('/api/bridge/status', async (_req: Request, res: Response) => {
+  await syncPendingPersonalizationIfNeeded();
   const live = await bridgeFetch('/api/status');
   if (live.ok) {
     res.json({ ...live.data, demoMode: false });
@@ -340,6 +432,72 @@ app.get('/api/bridge/config', (_req: Request, res: Response) => {
   });
 });
 
+app.get('/api/bridge/personalization', async (_req: Request, res: Response) => {
+  const store = getStore();
+  await syncPendingPersonalizationIfNeeded();
+  const live = await bridgeFetch('/api/personalization');
+  const serverMods = await bridgeFetch('/api/server-mods');
+  res.json({
+    demoMode: !live.ok,
+    pendingSync: Boolean(store.personalizationPendingSync),
+    personalization: store.personalization ?? defaultPersonalization(),
+    liveServerMods: serverMods.ok && Array.isArray(serverMods.data?.mods) ? serverMods.data.mods : [],
+    skippedServerOnlyMods:
+      serverMods.ok && Array.isArray(serverMods.data?.skippedServerOnlyMods)
+        ? serverMods.data.skippedServerOnlyMods
+        : [],
+  });
+});
+
+app.post('/api/bridge/personalization', requireAdmin, async (req: Request, res: Response) => {
+  const store = getStore();
+  const current = store.personalization ?? defaultPersonalization();
+  const body = req.body ?? {};
+  const next = {
+    welcomeTitle:
+      typeof body.welcomeTitle === 'string' && body.welcomeTitle.trim()
+        ? body.welcomeTitle.trim().slice(0, 80)
+        : current.welcomeTitle,
+    welcomeSubtitle:
+      typeof body.welcomeSubtitle === 'string'
+        ? body.welcomeSubtitle.trim().slice(0, 120)
+        : current.welcomeSubtitle,
+    tabHeader:
+      typeof body.tabHeader === 'string'
+        ? body.tabHeader.slice(0, 240)
+        : current.tabHeader,
+    tabFooter:
+      typeof body.tabFooter === 'string'
+        ? body.tabFooter.slice(0, 240)
+        : current.tabFooter,
+    chatFormatEnabled:
+      typeof body.chatFormatEnabled === 'boolean'
+        ? body.chatFormatEnabled
+        : current.chatFormatEnabled,
+    dailyCheckinBaseCoins:
+      typeof body.dailyCheckinBaseCoins === 'number'
+        ? Math.max(0, Math.min(10000, Math.round(body.dailyCheckinBaseCoins)))
+        : current.dailyCheckinBaseCoins,
+    nickChangeCostCoins:
+      typeof body.nickChangeCostCoins === 'number'
+        ? Math.max(0, Math.min(10000, Math.round(body.nickChangeCostCoins)))
+        : current.nickChangeCostCoins,
+    excludedClientMods: Array.isArray(body.excludedClientMods)
+      ? body.excludedClientMods.map((s: unknown) => String(s).trim()).filter(Boolean)
+      : current.excludedClientMods,
+  };
+  store.personalization = next;
+  saveStore(store);
+
+  const live = await bridgeFetch('/api/personalization', {
+    method: 'POST',
+    body: JSON.stringify(next),
+  });
+  store.personalizationPendingSync = !live.ok;
+  saveStore(store);
+  res.json({ ok: true, syncedLive: live.ok, pendingSync: !live.ok, personalization: next });
+});
+
 // --- Accounts & Skin Station APIs ---
 app.get('/api/accounts', (_req: Request, res: Response) => {
   const store = getStore();
@@ -347,11 +505,16 @@ app.get('/api/accounts', (_req: Request, res: Response) => {
     accounts: store.accounts.map((a) => ({
       id: a.id,
       username: a.username,
+      displayName: a.displayName || a.username,
       uuid: a.uuid,
       uuidNoDash: a.uuidNoDash,
       role: a.role,
       title: a.title,
+      titleColor: a.titleColor || 'b',
       starCoins: a.starCoins,
+      ownedCosmetics: a.ownedCosmetics || [],
+      equippedCapeId: a.equippedCapeId || null,
+      equippedTrailId: a.equippedTrailId || null,
       skinUrl: a.skinHash ? `/textures/${a.skinHash}.png` : null,
       skinModel: a.skinModel || 'default',
       capeUrl: a.capeHash ? `/textures/${a.capeHash}.png` : null,
@@ -361,45 +524,547 @@ app.get('/api/accounts', (_req: Request, res: Response) => {
 });
 
 app.post('/api/accounts/register', (req: Request, res: Response) => {
-  const { username, password, title } = req.body ?? {};
-  const cleanName = String(username || '').trim();
-  if (!/^[a-zA-Z0-9_]{3,16}$/.test(cleanName)) {
-    res.status(400).json({ error: '用户名需为 3–16 位字母、数字或下划线' });
-    return;
-  }
+  const { username, displayName, password, title } = req.body ?? {};
   if (!password || String(password).length < 6) {
     res.status(400).json({ error: '密码长度至少 6 位' });
     return;
   }
+
   const store = getStore();
-  if (store.accounts.some((a) => a.username.toLowerCase() === cleanName.toLowerCase())) {
-    res.status(409).json({ error: '该用户名已被注册' });
+  // Cross-field uniqueness: prevent username/displayName collisions in BOTH directions.
+  const takenIdentities = new Set<string>();
+  for (const a of store.accounts) {
+    takenIdentities.add(a.username.toLowerCase());
+    if (a.displayName) takenIdentities.add(a.displayName.toLowerCase());
+  }
+
+  let finalDisplayName: string | undefined;
+  if (typeof displayName === 'string' && displayName.trim()) {
+    const check = validateChineseDisplayName(displayName);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    if (findIdentityConflict(store, check.value)) {
+      res.status(409).json({ error: '该中文昵称已被现有账号的用户名或昵称占用，请换一个' });
+      return;
+    }
+    finalDisplayName = check.value;
+    takenIdentities.add(check.value.toLowerCase());
+  }
+
+  const preferredRaw = typeof username === 'string' ? username.trim() : '';
+  if (preferredRaw && findIdentityConflict(store, preferredRaw)) {
+    res.status(409).json({ error: '该英文游戏 ID 与现有账号的用户名或昵称冲突，请换一个' });
     return;
   }
+
+  const derived = deriveProtocolUsername(
+    typeof username === 'string' ? username : undefined,
+    finalDisplayName,
+    takenIdentities,
+  );
+  if (!derived.ok) {
+    res.status(400).json({ error: derived.error });
+    return;
+  }
+
+  const finalName = derived.username;
+  if (!finalDisplayName) {
+    finalDisplayName = finalName;
+  }
+
   const pw = hashPassword(String(password));
   const uuid = crypto.randomUUID();
-  const acc = {
+  const uuidNoDash = uuid.replaceAll('-', '');
+  const acc: AccountRecord = {
     id: crypto.randomUUID(),
-    username: cleanName,
+    username: finalName,
+    displayName: finalDisplayName,
     passwordHash: pw.hash,
     passwordSalt: pw.salt,
     uuid,
-    uuidNoDash: uuid.replaceAll('-', ''),
-    role: 'player' as const,
-    title: String(title || '初来乍到').slice(0, 16),
+    uuidNoDash,
+    role: 'player',
+    title: String(title || '初来乍到').trim().slice(0, 16) || '初来乍到',
+    titleColor: 'b',
+    equippedTitleId: null,
     starCoins: 100,
-    skinModel: 'default' as const,
+    skinModel: 'default',
+    ownedCosmetics: [],
+    equippedCapeId: null,
+    equippedTrailId: null,
+    version: 1,
+    processedOpIds: [],
     createdAt: new Date().toISOString(),
   };
+
+  // Auto-issue Yggdrasil accessToken so Launcher can register & log in seamlessly.
+  const accessToken = crypto.randomBytes(32).toString('hex');
+  const clientToken = crypto.randomUUID().replaceAll('-', '');
   store.accounts.push(acc);
+  store.tokens.push({
+    accessToken,
+    clientToken,
+    accountId: acc.id,
+    uuidNoDash: acc.uuidNoDash,
+    createdAt: Date.now(),
+    valid: true,
+  });
   saveStore(store);
+
   res.status(201).json({
     id: acc.id,
     username: acc.username,
+    displayName: acc.displayName,
     uuid: acc.uuid,
     uuidNoDash: acc.uuidNoDash,
     title: acc.title,
+    titleColor: acc.titleColor,
     starCoins: acc.starCoins,
+    accessToken,
+    clientToken,
+    yggdrasilUrl: `${getBaseUrl(req)}/api/yggdrasil`,
+    voxelhaven: serializeVoxelHavenAccount(acc),
+  });
+});
+
+// --- Player Self-Service & Unified StarCoin Cosmetics Shop ---
+app.get('/api/player/me', requirePlayer, (req: Request, res: Response) => {
+  const acc = findPlayerAccountByToken(extractBearerToken(req))!;
+  const nickChangeCostCoins = getEffectiveNickChangeCost();
+  res.json({
+    uuid: acc.uuid,
+    uuidNoDash: acc.uuidNoDash,
+    nickChangeCostCoins,
+    ...serializeVoxelHavenAccount(acc),
+  });
+});
+
+app.patch('/api/player/profile', requirePlayer, async (req: Request, res: Response) => {
+  const acc = findPlayerAccountByToken(extractBearerToken(req))!;
+  const store = getStore();
+  const { displayName, title } = req.body ?? {};
+  let changed = false;
+
+  if (typeof displayName === 'string' && displayName.trim()) {
+    const check = validateChineseDisplayName(displayName);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    const currentDisplay = acc.displayName || acc.username;
+    if (check.value !== currentDisplay) {
+      if (findIdentityConflict(store, check.value, acc.id)) {
+        res.status(409).json({ error: '该中文昵称与现有账号的用户名或昵称冲突' });
+        return;
+      }
+      const renameCost = getEffectiveNickChangeCost();
+      if (renameCost > 0 && acc.starCoins < renameCost) {
+        res.status(400).json({ error: `星币不足！改名需要 ${renameCost} 星币，当前仅剩 ${acc.starCoins}` });
+        return;
+      }
+      acc.starCoins -= renameCost;
+      acc.displayName = check.value;
+      changed = true;
+    }
+  }
+
+  if (typeof title === 'string' && title.trim()) {
+    const cleanTitle = title.replaceAll('§', '').trim().slice(0, 16);
+    if (cleanTitle && cleanTitle !== acc.title) {
+      acc.title = cleanTitle;
+      acc.equippedTitleId = null;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    bumpAccountVersion(acc);
+    saveStore(store);
+  }
+  const syncedLive = changed ? await pushAccountSyncToServer(acc) : true;
+  res.json({
+    ok: true,
+    syncedLive,
+    profile: {
+      uuid: acc.uuid,
+      uuidNoDash: acc.uuidNoDash,
+      ...serializeVoxelHavenAccount(acc),
+    },
+  });
+});
+
+app.get('/api/shop/catalog', (req: Request, res: Response) => {
+  res.json(getCosmeticsCatalog(getBaseUrl(req), TEXTURES_DIR));
+});
+
+app.post('/api/shop/buy', requirePlayer, async (req: Request, res: Response) => {
+  const acc = findPlayerAccountByToken(extractBearerToken(req))!;
+  const { itemId, autoEquip = true } = req.body ?? {};
+  const item = findCosmeticItem(String(itemId || ''));
+  if (!item) {
+    res.status(404).json({ error: '未找到该商城物品' });
+    return;
+  }
+  const owned = new Set(acc.ownedCosmetics || []);
+  if (owned.has(item.id)) {
+    res.status(409).json({ error: `你已拥有「${item.name}」` });
+    return;
+  }
+  if (acc.starCoins < item.price) {
+    res.status(400).json({ error: `星币不足！需要 ${item.price}，当前仅剩 ${acc.starCoins}` });
+    return;
+  }
+
+  const store = getStore();
+  acc.starCoins -= item.price;
+  owned.add(item.id);
+  acc.ownedCosmetics = [...owned];
+
+  if (autoEquip) {
+    if (item.type === 'cape') {
+      acc.equippedCapeId = item.id;
+      acc.capeHash = item.textureHash;
+    } else if (item.type === 'trail') {
+      acc.equippedTrailId = item.id;
+    } else if (item.type === 'title' && item.titleText) {
+      acc.title = item.titleText;
+      acc.titleColor = item.titleColor || 'b';
+      acc.equippedTitleId = item.id;
+    }
+  }
+
+  bumpAccountVersion(acc);
+  saveStore(store);
+  const syncedLive = await pushAccountSyncToServer(acc);
+  res.json({
+    ok: true,
+    syncedLive,
+    purchased: item.id,
+    profile: {
+      uuid: acc.uuid,
+      uuidNoDash: acc.uuidNoDash,
+      ...serializeVoxelHavenAccount(acc),
+    },
+  });
+});
+
+app.post('/api/shop/equip', requirePlayer, async (req: Request, res: Response) => {
+  const acc = findPlayerAccountByToken(extractBearerToken(req))!;
+  const { type, itemId } = req.body ?? {};
+  if (type !== 'cape' && type !== 'trail' && type !== 'title') {
+    res.status(400).json({ error: '非法装扮类型，仅支持 cape / trail / title' });
+    return;
+  }
+  const store = getStore();
+  const owned = new Set(acc.ownedCosmetics || []);
+
+  if (!itemId) {
+    if (type === 'cape') {
+      acc.equippedCapeId = null;
+      acc.capeHash = undefined;
+    } else if (type === 'trail') {
+      acc.equippedTrailId = null;
+    } else if (type === 'title') {
+      acc.title = '初来乍到';
+      acc.titleColor = 'b';
+      acc.equippedTitleId = null;
+    }
+  } else {
+    const item = findCosmeticItem(String(itemId));
+    if (!item || item.type !== type) {
+      res.status(404).json({ error: '未找到指定装扮' });
+      return;
+    }
+    if (!owned.has(item.id)) {
+      res.status(403).json({ error: `尚未购买「${item.name}」` });
+      return;
+    }
+    if (type === 'cape') {
+      acc.equippedCapeId = item.id;
+      acc.capeHash = item.textureHash;
+    } else if (type === 'trail') {
+      acc.equippedTrailId = item.id;
+    } else if (type === 'title' && item.titleText) {
+      acc.title = item.titleText;
+      acc.titleColor = item.titleColor || 'b';
+      acc.equippedTitleId = item.id;
+    }
+  }
+
+  bumpAccountVersion(acc);
+  saveStore(store);
+  const syncedLive = await pushAccountSyncToServer(acc);
+  res.json({
+    ok: true,
+    syncedLive,
+    profile: {
+      uuid: acc.uuid,
+      uuidNoDash: acc.uuidNoDash,
+      ...serializeVoxelHavenAccount(acc),
+    },
+  });
+});
+
+// --- Internal MC Server <-> Account Center Authoritative Ledger APIs (protected by bridgeToken) ---
+app.get('/api/internal/personalization', requireBridgeToken, (_req: Request, res: Response) => {
+  const store = getStore();
+  res.json(store.personalization ?? defaultPersonalization());
+});
+
+app.get('/api/internal/account/:uuid', requireBridgeToken, (req: Request, res: Response) => {
+  const store = getStore();
+  const raw = String(req.params.uuid).replaceAll('-', '').toLowerCase();
+  const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === raw);
+  if (!acc) {
+    res.status(404).json({ error: 'Account not found' });
+    return;
+  }
+  res.json({
+    uuid: acc.uuid,
+    uuidNoDash: acc.uuidNoDash,
+    ...serializeVoxelHavenAccount(acc),
+  });
+});
+
+app.post('/api/internal/account/:uuid/apply-op', requireBridgeToken, (req: Request, res: Response) => {
+  const store = getStore();
+  const raw = String(req.params.uuid).replaceAll('-', '').toLowerCase();
+  const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === raw);
+  if (!acc) {
+    res.status(404).json({ error: 'Account not found' });
+    return;
+  }
+  const body = req.body ?? {};
+  const opId = typeof body.opId === 'string' ? body.opId.trim() : '';
+  const kind = typeof body.kind === 'string' ? body.kind.trim() : '';
+  if (!opId || !kind) {
+    res.status(400).json({ error: 'opId 和 kind 不能为空' });
+    return;
+  }
+  if (!Array.isArray(acc.processedOpIds)) acc.processedOpIds = [];
+  if (acc.processedOpIds.includes(opId)) {
+    res.json({
+      ok: true,
+      duplicate: true,
+      uuid: acc.uuid,
+      uuidNoDash: acc.uuidNoDash,
+      ...serializeVoxelHavenAccount(acc),
+    });
+    return;
+  }
+
+  const owned = new Set(acc.ownedCosmetics || []);
+  switch (kind) {
+    case 'delta_coins': {
+      const delta = Math.round(Number(body.deltaCoins ?? 0));
+      if (!Number.isFinite(delta)) {
+        res.status(400).json({ error: '非法 deltaCoins' });
+        return;
+      }
+      if (delta < 0 && acc.starCoins + delta < 0) {
+        res.status(400).json({ error: `星币余额不足，当前仅剩 ${acc.starCoins}` });
+        return;
+      }
+      acc.starCoins = Math.max(0, acc.starCoins + delta);
+      break;
+    }
+    case 'buy': {
+      const item = findCosmeticItem(String(body.itemId || ''));
+      if (!item) {
+        res.status(404).json({ error: '未找到商城物品' });
+        return;
+      }
+      if (owned.has(item.id)) {
+        res.status(409).json({ error: `你已拥有「${item.name}」` });
+        return;
+      }
+      if (acc.starCoins < item.price) {
+        res.status(400).json({ error: `星币不足！需要 ${item.price}，当前仅剩 ${acc.starCoins}` });
+        return;
+      }
+      acc.starCoins -= item.price;
+      owned.add(item.id);
+      acc.ownedCosmetics = [...owned];
+      if (item.type === 'cape') {
+        acc.equippedCapeId = item.id;
+        acc.capeHash = item.textureHash;
+      } else if (item.type === 'trail') {
+        acc.equippedTrailId = item.id;
+      } else if (item.type === 'title' && item.titleText) {
+        acc.title = item.titleText;
+        acc.titleColor = item.titleColor || 'b';
+        acc.equippedTitleId = item.id;
+      }
+      break;
+    }
+    case 'equip': {
+      const itemType = String(body.itemType || '');
+      const itemId = body.itemId ? String(body.itemId) : '';
+      if (itemType !== 'cape' && itemType !== 'trail' && itemType !== 'title') {
+        res.status(400).json({ error: '非法装扮类型' });
+        return;
+      }
+      if (!itemId || itemId.toLowerCase() === 'none') {
+        if (itemType === 'cape') {
+          acc.equippedCapeId = null;
+          acc.capeHash = undefined;
+        } else if (itemType === 'trail') {
+          acc.equippedTrailId = null;
+        } else if (itemType === 'title') {
+          acc.title = '初来乍到';
+          acc.titleColor = 'b';
+          acc.equippedTitleId = null;
+        }
+      } else {
+        const item = findCosmeticItem(itemId);
+        if (!item || item.type !== itemType) {
+          res.status(404).json({ error: '未找到指定装扮' });
+          return;
+        }
+        if (!owned.has(item.id)) {
+          res.status(403).json({ error: `尚未购买「${item.name}」` });
+          return;
+        }
+        if (itemType === 'cape') {
+          acc.equippedCapeId = item.id;
+          acc.capeHash = item.textureHash;
+        } else if (itemType === 'trail') {
+          acc.equippedTrailId = item.id;
+        } else if (itemType === 'title' && item.titleText) {
+          acc.title = item.titleText;
+          acc.titleColor = item.titleColor || 'b';
+          acc.equippedTitleId = item.id;
+        }
+      }
+      break;
+    }
+    case 'title': {
+      const cleanTitle = String(body.textValue || '').replaceAll('§', '').trim().slice(0, 16);
+      if (!cleanTitle) {
+        res.status(400).json({ error: '称号不能为空' });
+        return;
+      }
+      acc.title = cleanTitle;
+      if (typeof body.colorValue === 'string' && /^[0-9a-f]$/i.test(body.colorValue)) {
+        acc.titleColor = body.colorValue.toLowerCase();
+      }
+      acc.equippedTitleId = null;
+      break;
+    }
+    case 'nick': {
+      const check = validateChineseDisplayName(String(body.textValue || ''));
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      const currentDisplay = acc.displayName || acc.username;
+      if (check.value !== currentDisplay) {
+        if (findIdentityConflict(store, check.value, acc.id)) {
+          res.status(409).json({ error: '该中文昵称与现有账号的用户名或昵称冲突，请换一个' });
+          return;
+        }
+        // Ignore caller-supplied costCoins completely; Account Center is the sole authority.
+        const cost = getEffectiveNickChangeCost();
+        if (cost > 0 && acc.starCoins < cost) {
+          res.status(400).json({ error: `星币不足！改名需要 ${cost} 星币，当前仅剩 ${acc.starCoins}` });
+          return;
+        }
+        acc.starCoins -= cost;
+        acc.displayName = check.value;
+      }
+      break;
+    }
+    default:
+      res.status(400).json({ error: `未知操作类型: ${kind}` });
+      return;
+  }
+
+  acc.processedOpIds.push(opId);
+  if (acc.processedOpIds.length > 200) {
+    acc.processedOpIds.splice(0, acc.processedOpIds.length - 200);
+  }
+  bumpAccountVersion(acc);
+  saveStore(store);
+
+  res.json({
+    ok: true,
+    duplicate: false,
+    uuid: acc.uuid,
+    uuidNoDash: acc.uuidNoDash,
+    ...serializeVoxelHavenAccount(acc),
+  });
+});
+
+app.post('/api/internal/account/:uuid/sync', requireBridgeToken, (req: Request, res: Response) => {
+  const store = getStore();
+  const raw = String(req.params.uuid).replaceAll('-', '').toLowerCase();
+  const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === raw);
+  if (!acc) {
+    res.status(404).json({ error: 'Account not found' });
+    return;
+  }
+  const body = req.body ?? {};
+  if (typeof body.displayName === 'string' && body.displayName.trim()) {
+    const check = validateChineseDisplayName(body.displayName);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    if (check.value !== (acc.displayName || acc.username) && findIdentityConflict(store, check.value, acc.id)) {
+      res.status(409).json({ error: '该中文昵称与现有账号冲突' });
+      return;
+    }
+    acc.displayName = check.value;
+  }
+  if (typeof body.title === 'string' && body.title.trim()) {
+    acc.title = body.title.replaceAll('§', '').trim().slice(0, 16);
+  }
+  if (typeof body.titleColor === 'string' && /^[0-9a-f]$/i.test(body.titleColor)) {
+    acc.titleColor = body.titleColor.toLowerCase();
+  }
+  if (body.equippedTitleId !== undefined) {
+    acc.equippedTitleId = body.equippedTitleId ? String(body.equippedTitleId) : null;
+  }
+  if (typeof body.starCoins === 'number' && Number.isFinite(body.starCoins)) {
+    acc.starCoins = Math.max(0, Math.round(body.starCoins));
+  } else if (typeof body.deltaCoins === 'number' && Number.isFinite(body.deltaCoins)) {
+    acc.starCoins = Math.max(0, Math.round(acc.starCoins + body.deltaCoins));
+  }
+  if (Array.isArray(body.ownedCosmetics)) {
+    const merged = new Set([...(acc.ownedCosmetics || []), ...body.ownedCosmetics.map(String)]);
+    acc.ownedCosmetics = [...merged];
+  }
+  if (body.equippedCapeId !== undefined) {
+    if (body.equippedCapeId === null || body.equippedCapeId === '') {
+      acc.equippedCapeId = null;
+      acc.capeHash = undefined;
+    } else {
+      const cape = findCosmeticItem(String(body.equippedCapeId));
+      if (cape && cape.type === 'cape') {
+        acc.equippedCapeId = cape.id;
+        acc.capeHash = cape.textureHash;
+      }
+    }
+  }
+  if (body.equippedTrailId !== undefined) {
+    if (body.equippedTrailId === null || body.equippedTrailId === '') {
+      acc.equippedTrailId = null;
+    } else {
+      const trail = findCosmeticItem(String(body.equippedTrailId));
+      if (trail && trail.type === 'trail') {
+        acc.equippedTrailId = trail.id;
+      }
+    }
+  }
+  bumpAccountVersion(acc);
+  saveStore(store);
+  res.json({
+    ok: true,
+    uuid: acc.uuid,
+    uuidNoDash: acc.uuidNoDash,
+    ...serializeVoxelHavenAccount(acc),
   });
 });
 
@@ -416,8 +1081,11 @@ app.patch('/api/accounts/:uuid', requireAdmin, (req: Request, res: Response) => 
   }
   if (typeof req.body?.title === 'string' && req.body.title.trim()) {
     acc.title = req.body.title.trim().slice(0, 16);
+    acc.equippedTitleId = null;
   }
+  bumpAccountVersion(acc);
   saveStore(store);
+  pushAccountSyncToServer(acc).catch(() => {});
   res.json({ ok: true, uuid: acc.uuid, title: acc.title, starCoins: acc.starCoins });
 });
 
@@ -461,7 +1129,64 @@ app.post('/api/accounts/:uuid/cape', upload.single('file'), (req: Request, res: 
 });
 
 // --- Distribution Manifest Center ---
-app.get('/api/distribution/manifest/:loader', (req: Request, res: Response) => {
+function isModCompatibleWithLoader(modLoader: string | undefined, loader: LoaderType): boolean {
+  const norm = (modLoader || 'unknown').toLowerCase();
+  if (loader === 'hybrid') {
+    return norm === 'hybrid-core' || norm === 'neoforge' || norm === 'fabric' || norm === 'dual';
+  }
+  return norm === loader || norm === 'dual';
+}
+
+interface LiveServerModRaw {
+  id?: string;
+  name?: string;
+  fileName: string;
+  version?: string;
+  size?: number;
+  sha256?: string;
+  modLoader?: string;
+  environment?: string;
+  clientRequired?: boolean;
+  description?: string;
+}
+
+async function fetchPublishedLiveServerMods(store: ReturnType<typeof getStore>): Promise<{
+  online: boolean;
+  mods: LiveServerModRaw[];
+}> {
+  const excluded = new Set(store.personalization?.excludedClientMods || []);
+  const live = await bridgeFetch('/api/server-mods');
+  if (!live.ok || !Array.isArray(live.data?.mods)) {
+    return { online: false, mods: [] };
+  }
+  const mods: LiveServerModRaw[] = [];
+  for (const sMod of live.data.mods) {
+    const rawName = String(sMod?.fileName || '');
+    const fileName = path.basename(rawName);
+    if (!fileName || fileName !== rawName || !fileName.toLowerCase().endsWith('.jar')) continue;
+    if (excluded.has(fileName)) continue;
+    if (sMod?.clientRequired === false || String(sMod?.environment || '').toLowerCase() === 'server') {
+      continue;
+    }
+    const loader = String(sMod?.modLoader || 'unknown').toLowerCase();
+    if (loader === 'unknown') continue;
+    mods.push({
+      id: sMod.id ? String(sMod.id) : undefined,
+      name: sMod.name ? String(sMod.name) : undefined,
+      fileName,
+      version: sMod.version ? String(sMod.version) : undefined,
+      size: typeof sMod.size === 'number' ? sMod.size : Number(sMod.size || 0),
+      sha256: sMod.sha256 ? String(sMod.sha256).toLowerCase() : '',
+      modLoader: loader,
+      environment: sMod.environment ? String(sMod.environment) : 'both',
+      clientRequired: true,
+      description: sMod.description ? String(sMod.description) : undefined,
+    });
+  }
+  return { online: true, mods };
+}
+
+app.get('/api/distribution/manifest/:loader', async (req: Request, res: Response) => {
   if (!isLoaderType(req.params.loader)) {
     res.status(400).json({ error: '非法 loader，仅支持 hybrid / neoforge / fabric' });
     return;
@@ -469,16 +1194,117 @@ app.get('/api/distribution/manifest/:loader', (req: Request, res: Response) => {
   const loader = req.params.loader;
   const store = getStore();
   const manifest = store.manifests[loader];
-  const baseUrl = `${req.protocol}://${req.get('host')}`;
+  const baseUrl = getBaseUrl(req);
+
+  const publicMods: Array<Record<string, unknown>> = manifest.mods.map(
+    ({ sourcePath: _sp, ...publicMod }) => ({
+      ...publicMod,
+      source: publicMod.uploaded ? 'panel-upload' : 'panel-builtin',
+      downloadUrl: `${baseUrl}/api/distribution/files/${encodeURIComponent(publicMod.fileName)}`,
+    }),
+  );
+
+  // Merge live server-installed mods:
+  // - same non-empty sha256 (same or different filename): keep existing entry and mark required
+  // - same fileName with different sha256 ("同名换版"): replace stale panel entry with live server entry
+  // - otherwise: append live server entry as required client download
+  const { online: serverLiveOnline, mods: liveMods } = await fetchPublishedLiveServerMods(store);
+  if (serverLiveOnline) {
+    for (const sMod of liveMods) {
+      if (!isModCompatibleWithLoader(sMod.modLoader, loader)) continue;
+      const sha256 = (sMod.sha256 || '').toLowerCase();
+      const liveEntry: Record<string, unknown> = {
+        id: String(sMod.id || `server-${sMod.fileName}`),
+        name: String(sMod.name || sMod.fileName),
+        fileName: sMod.fileName,
+        version: String(sMod.version || '1.0.0'),
+        size: Number(sMod.size || 0),
+        sha256,
+        required: true,
+        enabled: true,
+        category: 'module',
+        modLoader: String(sMod.modLoader || 'unknown'),
+        uploaded: false,
+        source: 'server-live',
+        description: String(sMod.description || '服务端已安装必需模组，启动时将自动拉取至本地'),
+        downloadUrl: `${baseUrl}/api/distribution/server-mods/${encodeURIComponent(sMod.fileName)}`,
+      };
+
+      const hashMatch = sha256
+        ? publicMods.find((m) => String(m.sha256 || '').toLowerCase() === sha256)
+        : undefined;
+      if (hashMatch) {
+        hashMatch.required = true;
+        hashMatch.enabled = true;
+        continue;
+      }
+
+      const nameIdx = publicMods.findIndex((m) => m.fileName === sMod.fileName);
+      if (nameIdx >= 0) {
+        publicMods[nameIdx] = liveEntry;
+      } else {
+        publicMods.push(liveEntry);
+      }
+    }
+  }
+
   res.json({
     ...manifest,
+    serverLiveOnline,
     yggdrasilUrl: `${baseUrl}/api/yggdrasil`,
     serverName: store.serverName,
-    mods: manifest.mods.map(({ sourcePath: _sp, ...publicMod }) => ({
-      ...publicMod,
-      downloadUrl: `${baseUrl}/api/distribution/files/${encodeURIComponent(publicMod.fileName)}`,
-    })),
+    mods: publicMods,
   });
+});
+
+app.get('/api/distribution/server-mods/:filename', async (req: Request, res: Response) => {
+  const rawName = String(req.params.filename || '');
+  const fileName = path.basename(rawName);
+  if (fileName !== rawName || !fileName.toLowerCase().endsWith('.jar')) {
+    res.status(400).json({ error: '非法模组文件名' });
+    return;
+  }
+  const store = getStore();
+  // Restrict proxy strictly to explicitly published, client-required manifest entries.
+  const { online, mods: liveMods } = await fetchPublishedLiveServerMods(store);
+  if (!online) {
+    res.status(502).json({ error: '无法从 MC 服务端拉取模组（桥接离线）' });
+    return;
+  }
+  const allowed = liveMods.find(
+    (m) =>
+      m.fileName === fileName &&
+      (isModCompatibleWithLoader(m.modLoader, 'hybrid') ||
+        isModCompatibleWithLoader(m.modLoader, 'neoforge') ||
+        isModCompatibleWithLoader(m.modLoader, 'fabric')),
+  );
+  if (!allowed) {
+    res.status(404).json({ error: '该模组不在已发布的客户端必装清单中' });
+    return;
+  }
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30_000);
+    const upstream = await fetch(
+      `${store.bridgeUrl}/api/server-mods/download/${encodeURIComponent(fileName)}`,
+      {
+        signal: controller.signal,
+        headers: { Authorization: `Bearer ${store.bridgeToken}` },
+      },
+    );
+    clearTimeout(timer);
+    if (!upstream.ok) {
+      res.status(upstream.status === 404 ? 404 : 502).json({ error: '服务端未提供该模组文件' });
+      return;
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    res.setHeader('Content-Type', 'application/java-archive');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName.replace(/"/g, '')}"`);
+    res.setHeader('Content-Length', String(buf.byteLength));
+    res.send(buf);
+  } catch {
+    res.status(502).json({ error: '无法从 MC 服务端拉取模组（桥接离线）' });
+  }
 });
 
 app.post('/api/distribution/mods/scan', requireAdmin, (_req: Request, res: Response) => {
@@ -672,8 +1498,9 @@ wss.on('connection', async (ws, req) => {
   }
 });
 
-// Periodic telemetry tick broadcast
+// Periodic telemetry tick broadcast & pending personalization sync retry
 setInterval(async () => {
+  await syncPendingPersonalizationIfNeeded();
   if (wss.clients.size === 0) return;
   const live = await bridgeFetch('/api/status');
   const status = live.ok ? { ...live.data, demoMode: false } : getDemoStatus();

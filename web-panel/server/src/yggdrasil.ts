@@ -72,6 +72,33 @@ yggdrasilRouter.get('/', (_req: Request, res: Response) => {
   });
 });
 
+export function findAccountByLogin(store: ReturnType<typeof getStore>, identifier: string): AccountRecord | undefined {
+  const needle = identifier.trim().toLowerCase();
+  if (!needle) return undefined;
+  return store.accounts.find(
+    (a) =>
+      a.username.toLowerCase() === needle ||
+      (a.displayName && a.displayName.toLowerCase() === needle),
+  );
+}
+
+export function serializeVoxelHavenAccount(acc: AccountRecord) {
+  return {
+    username: acc.username,
+    displayName: acc.displayName || acc.username,
+    title: acc.title,
+    titleColor: acc.titleColor || 'b',
+    equippedTitleId: acc.equippedTitleId || null,
+    starCoins: acc.starCoins,
+    ownedCosmetics: acc.ownedCosmetics || [],
+    equippedCapeId: acc.equippedCapeId || null,
+    equippedTrailId: acc.equippedTrailId || null,
+    version: acc.version || 1,
+    skinUrl: acc.skinHash ? `/textures/${acc.skinHash}.png` : null,
+    capeUrl: acc.capeHash ? `/textures/${acc.capeHash}.png` : null,
+  };
+}
+
 // Authenticate
 yggdrasilRouter.post('/authserver/authenticate', (req: Request, res: Response) => {
   const { username, password, clientToken, requestUser } = req.body ?? {};
@@ -83,7 +110,7 @@ yggdrasilRouter.post('/authserver/authenticate', (req: Request, res: Response) =
     return;
   }
   const store = getStore();
-  const acc = store.accounts.find((a) => a.username.toLowerCase() === String(username).toLowerCase());
+  const acc = findAccountByLogin(store, String(username));
   if (!acc || !verifyPassword(String(password), acc.passwordHash, acc.passwordSalt)) {
     res.status(403).json({
       error: 'ForbiddenOperationException',
@@ -109,6 +136,7 @@ yggdrasilRouter.post('/authserver/authenticate', (req: Request, res: Response) =
     clientToken: finalClientToken,
     availableProfiles: [profile],
     selectedProfile: profile,
+    voxelhaven: serializeVoxelHavenAccount(acc),
     ...(requestUser ? { user: { id: acc.uuidNoDash, properties: [] } } : {}),
   });
 });
@@ -250,7 +278,11 @@ yggdrasilRouter.post('/api/profiles/minecraft', (req: Request, res: Response) =>
   const names = Array.isArray(req.body) ? req.body.map((n) => String(n).toLowerCase()) : [];
   const store = getStore();
   const found = store.accounts
-    .filter((a) => names.includes(a.username.toLowerCase()))
+    .filter(
+      (a) =>
+        names.includes(a.username.toLowerCase()) ||
+        (a.displayName && names.includes(a.displayName.toLowerCase())),
+    )
     .map((a) => ({ id: a.uuidNoDash, name: a.username }));
   res.json(found);
 });

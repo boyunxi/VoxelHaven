@@ -10,15 +10,19 @@ import com.voxelhaven.gameplay.RealmCommands;
 import com.voxelhaven.gameplay.RealmDataStore;
 import com.voxelhaven.gameplay.VoxelHavenRegistry;
 import com.voxelhaven.modules.ModuleManager;
+import com.voxelhaven.network.CosmeticActionPayload;
 import com.voxelhaven.network.QuickActionPayload;
 import com.voxelhaven.network.SyncProfilePayload;
 import com.voxelhaven.network.WaystoneTeleportPayload;
+import com.voxelhaven.server.PanelSyncClient;
+import com.voxelhaven.server.ServerPersonalizationService;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 
+import java.util.List;
 import java.util.Optional;
 
 public final class VoxelHavenCommon {
@@ -90,6 +94,12 @@ public final class VoxelHavenCommon {
         net.registerC2S(QuickActionPayload.TYPE, QuickActionPayload.STREAM_CODEC, (payload, ctx) ->
                 ctx.execute(() -> ModuleManager.handleQuickAction(ctx.player(), payload.action()))
         );
+
+        net.registerC2S(CosmeticActionPayload.TYPE, CosmeticActionPayload.STREAM_CODEC, (payload, ctx) ->
+                ctx.execute(() -> ServerPersonalizationService.handleCosmeticAction(
+                        ctx.player(), payload.action(), payload.targetId()
+                ))
+        );
     }
 
     private static void registerEvents() {
@@ -99,6 +109,7 @@ public final class VoxelHavenCommon {
             dataStore = new RealmDataStore(server);
             bridgeHttp = new ServerBridgeHttp(server);
             bridgeHttp.start();
+            PanelSyncClient.pullPersonalizationAsync(server);
             ModuleManager.onServerStarting(server);
         });
 
@@ -117,6 +128,7 @@ public final class VoxelHavenCommon {
             if (bridgeHttp != null) {
                 bridgeHttp.onServerTick();
             }
+            ServerPersonalizationService.onServerTick(server);
         });
 
         events.onRegisterCommands(RealmCommands::register);
@@ -125,11 +137,12 @@ public final class VoxelHavenCommon {
             if (dataStore != null) {
                 dataStore.getOrCreatePlayer(player);
             }
+            ServerPersonalizationService.onPlayerJoin(player);
             syncPlayerProfile(player);
             player.displayClientMessage(
                     Component.literal("§6[VoxelHaven] §7欢迎来到体素秘境！加载器: §b"
                             + PlatformServices.PLATFORM.getPlatformName()
-                            + " §7| 输入 §e/vh info §7查看详情，按 §eK §7打开个性工坊。"),
+                            + " §7| §e/vh shop §7商城 · §e/vh nick <中文名> §7· §e/vh checkin §7签到 · §eK §7工坊"),
                     false
             );
             if (bridgeHttp != null) {
@@ -142,6 +155,10 @@ public final class VoxelHavenCommon {
                 bridgeHttp.appendLog("LEAVE", player.getGameProfile().getName() + " left the realm");
             }
         });
+
+        events.onServerChat(ServerPersonalizationService::handleChatMessage);
+        events.onFormatDisplayName(ServerPersonalizationService::formatDisplayName);
+        events.onFormatTabListName(ServerPersonalizationService::formatTabListName);
 
         events.onBlockBreak(ModuleManager::onBlockBreak);
         events.onPlayerDeath(ModuleManager::onPlayerDeath);
@@ -166,6 +183,9 @@ public final class VoxelHavenCommon {
         ServerLevel targetLevel = RealmCommands.findLevel(player, ws.dimension);
         rec.starCoins -= cost;
         dataStore.save();
+        RealmDataStore.PendingSyncOp op = PanelSyncClient.newOp(rec.uuid, "delta_coins");
+        op.deltaCoins = -cost;
+        PanelSyncClient.enqueueAndFlush(player.server, op);
         RealmCommands.teleport(player, targetLevel, new BlockPos(ws.x, ws.y + 1, ws.z));
         player.displayClientMessage(Component.literal("§b[传送界碑] §a已传送至 §e" + ws.name + " §7(-" + cost + " 星币)"), true);
         syncPlayerProfile(player);
@@ -178,12 +198,16 @@ public final class VoxelHavenCommon {
         RealmDataStore.PlayerRecord rec = dataStore.getOrCreatePlayer(player);
         VoxelHavenConfig cfg = VoxelHavenConfig.get();
         SyncProfilePayload payload = new SyncProfilePayload(
+                rec.displayName != null ? rec.displayName : rec.name,
                 rec.title,
                 rec.starCoins,
                 cfg.motd,
                 cfg.waystoneTeleportCostCoins,
                 ModuleManager.getActiveModuleIds(),
-                dataStore.toNetworkWaystones()
+                dataStore.toNetworkWaystones(),
+                rec.equippedCapeId,
+                rec.equippedTrailId,
+                rec.ownedCosmetics != null ? rec.ownedCosmetics : List.of()
         );
         PlatformServices.NETWORK.sendToPlayer(player, payload);
     }

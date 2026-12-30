@@ -3,11 +3,13 @@ package com.voxelhaven.neoforge;
 import com.mojang.brigadier.CommandDispatcher;
 import com.voxelhaven.compat.IEventHelper;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
+import net.neoforged.neoforge.event.ServerChatEvent;
 import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.level.BlockEvent;
@@ -76,5 +78,39 @@ public class NeoForgeEventHelper implements IEventHelper {
                 }
             }
         });
+    }
+
+    @Override
+    public void onServerChat(ChatCallback listener) {
+        NeoForge.EVENT_BUS.addListener((ServerChatEvent e) -> {
+            if (!listener.allowChatMessage(e.getPlayer(), e.getRawText())) {
+                e.setCanceled(true);
+            }
+        });
+    }
+
+    @Override
+    public void onFormatDisplayName(NameFormatCallback listener) {
+        NeoForge.EVENT_BUS.addListener((PlayerEvent.NameFormat e) ->
+                e.setDisplayname(listener.format(e.getEntity(), e.getDisplayname()))
+        );
+    }
+
+    @Override
+    public void onFormatTabListName(NameFormatCallback listener) {
+        NeoForge.EVENT_BUS.addListener((PlayerEvent.TabListNameFormat e) ->
+                e.setDisplayName(listener.format(e.getEntity(), e.getDisplayName()))
+        );
+    }
+
+    @Override
+    public void refreshPlayerNames(ServerPlayer player) {
+        player.refreshDisplayName();
+        player.refreshTabListName();
+        if (player.server != null) {
+            player.server.getPlayerList().broadcastAll(
+                    new ClientboundPlayerInfoUpdatePacket(ClientboundPlayerInfoUpdatePacket.Action.UPDATE_DISPLAY_NAME, player)
+            );
+        }
     }
 }

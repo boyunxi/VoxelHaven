@@ -35,10 +35,21 @@ public class VoxelHavenConfig {
     public String bridgeHost = "127.0.0.1";
     public int bridgePort = 25580;
     public String bridgeToken = generateToken();
+    public String panelUrl = "http://127.0.0.1:3800";
     public String motd = "欢迎来到 VoxelHaven 体素秘境 · 复古像素原版增强服";
     public int startingCoins = 100;
     public int returnCompassCooldownSec = 15;
     public int waystoneTeleportCostCoins = 5;
+
+    // Server personalization (hot-editable via Web Panel)
+    public String welcomeTitle = "§6✦ 体素秘境 VoxelHaven";
+    public String welcomeSubtitle = "§7欢迎回来，§e{name} §7· 当前星币 §6{coins}";
+    public String tabHeader = "§6✦ §lVoxelHaven · 体素秘境 §6✦\n§7玩家: §e{name} §7| 星币: §6{coins}";
+    public String tabFooter = "§7在线: §a{online}/{max} §7| TPS: §b{tps} §7| 输入 §e/vh shop §7打开商城";
+    public boolean chatFormatEnabled = true;
+    public int dailyCheckinBaseCoins = 30;
+    public int nickChangeCostCoins = 0;
+    public java.util.List<String> excludedClientMods = new java.util.ArrayList<>();
 
     // Modular feature toggles & parameters
     public Map<String, Boolean> enabledModules = defaultModules();
@@ -102,6 +113,24 @@ public class VoxelHavenConfig {
         }
         if (cfg.hudPosition == null || (!cfg.hudPosition.equals("TOP_LEFT") && !cfg.hudPosition.equals("TOP_RIGHT"))) {
             cfg.hudPosition = "TOP_LEFT";
+        }
+        if (cfg.panelUrl == null || cfg.panelUrl.isBlank()) {
+            cfg.panelUrl = "http://127.0.0.1:3800";
+        }
+        if (cfg.excludedClientMods == null) {
+            cfg.excludedClientMods = new java.util.ArrayList<>();
+        }
+        if (cfg.welcomeTitle == null || cfg.welcomeTitle.isBlank()) {
+            cfg.welcomeTitle = "§6✦ 体素秘境 VoxelHaven";
+        }
+        if (cfg.welcomeSubtitle == null) {
+            cfg.welcomeSubtitle = "§7欢迎回来，§e{name} §7· 当前星币 §6{coins}";
+        }
+        if (cfg.tabHeader == null) {
+            cfg.tabHeader = "§6✦ §lVoxelHaven · 体素秘境 §6✦\n§7玩家: §e{name} §7| 星币: §6{coins}";
+        }
+        if (cfg.tabFooter == null) {
+            cfg.tabFooter = "§7在线: §a{online}/{max} §7| TPS: §b{tps} §7| 输入 §e/vh shop §7打开商城";
         }
         cfg.save();
         instance = cfg;

@@ -7,6 +7,37 @@ export interface AuthProfile {
   uuid: string;
   accessToken: string;
   yggdrasilUrl?: string;
+  displayName?: string | null;
+  title?: string | null;
+  titleColor?: string | null;
+  equippedTitleId?: string | null;
+  starCoins: number;
+  nickChangeCostCoins?: number;
+  ownedCosmetics: string[];
+  equippedCapeId?: string | null;
+  equippedTrailId?: string | null;
+  skinUrl?: string | null;
+  capeUrl?: string | null;
+}
+
+export interface CosmeticItem {
+  id: string;
+  type: 'cape' | 'trail' | 'title';
+  name: string;
+  description: string;
+  price: number;
+  previewColor: string;
+  accentColor: string;
+  textureUrl?: string | null;
+  particleKey?: string | null;
+  titleText?: string | null;
+  titleColor?: string | null;
+}
+
+export interface CosmeticsCatalog {
+  capes: CosmeticItem[];
+  trails: CosmeticItem[];
+  titles: CosmeticItem[];
 }
 
 export type LoaderKind = 'hybrid' | 'fabric' | 'neoforge';
@@ -98,6 +129,7 @@ export interface ManifestMod {
   enabled: boolean;
   category?: 'runtime' | 'core' | 'module' | 'config';
   modLoader?: 'hybrid-core' | 'neoforge' | 'fabric' | 'dual' | 'unknown';
+  source?: 'panel-builtin' | 'panel-upload' | 'server-live' | string;
   description: string;
   downloadUrl: string;
 }
@@ -111,6 +143,7 @@ export interface DistributionManifest {
   yggdrasilUrl: string;
   serverName: string;
   updatedAt: string;
+  serverLiveOnline?: boolean;
   mods: ManifestMod[];
 }
 
@@ -140,15 +173,19 @@ export async function getLauncherState(): Promise<LauncherState> {
     panelUrl: 'http://127.0.0.1:3800',
     loader: 'hybrid',
     memoryMb: 4096,
-    serverAddress: '127.0.0.1:25565',
+    serverAddress: '',
     theme: 'CLASSIC_OAK',
     javaPath: null,
-    autoConnect: false,
+    autoConnect: true,
     profile: {
       mode: 'offline',
       username: 'VoxelPlayer',
       uuid: '00000000000030008000000000000000',
       accessToken: '0',
+      displayName: 'VoxelPlayer',
+      title: '离线旅人',
+      starCoins: 0,
+      ownedCosmetics: [],
     },
   };
 }
@@ -197,7 +234,91 @@ export async function loginAccount(
     username,
     uuid: 'preview-uuid',
     accessToken: mode === 'yggdrasil' ? '***SET***' : '0',
+    displayName: username,
+    title: '预览旅人',
+    starCoins: 100,
+    ownedCosmetics: [],
   };
+}
+
+export async function registerAccount(
+  username: string,
+  displayName: string,
+  password: string,
+): Promise<AuthProfile> {
+  if (isTauriRuntime()) {
+    return invoke<AuthProfile>('register_account', {
+      username: username.trim() || null,
+      displayName: displayName.trim() || null,
+      password,
+    });
+  }
+  const res = await fetch('/api/accounts/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, displayName, password }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return {
+    mode: 'yggdrasil',
+    username: data.username,
+    uuid: data.uuidNoDash,
+    accessToken: '***SET***',
+    displayName: data.displayName,
+    title: data.title,
+    starCoins: data.starCoins,
+    ownedCosmetics: [],
+  };
+}
+
+export async function refreshPlayerProfile(): Promise<AuthProfile> {
+  if (isTauriRuntime()) {
+    return invoke<AuthProfile>('refresh_player_profile');
+  }
+  throw new Error('请在 Tauri 客户端中刷新账号余额');
+}
+
+export async function updatePlayerProfile(
+  displayName?: string,
+  title?: string,
+): Promise<AuthProfile> {
+  if (isTauriRuntime()) {
+    return invoke<AuthProfile>('update_player_profile', {
+      displayName: displayName?.trim() || null,
+      title: title?.trim() || null,
+    });
+  }
+  throw new Error('请在 Tauri 客户端中修改资料');
+}
+
+export async function fetchShopCatalog(): Promise<CosmeticsCatalog> {
+  if (isTauriRuntime()) {
+    return invoke<CosmeticsCatalog>('fetch_shop_catalog');
+  }
+  const res = await fetch('/api/shop/catalog');
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+export async function buyCosmetic(
+  itemId: string,
+  autoEquip = true,
+): Promise<AuthProfile> {
+  if (isTauriRuntime()) {
+    return invoke<AuthProfile>('buy_cosmetic', { itemId, autoEquip });
+  }
+  throw new Error('请在 Tauri 客户端中购买装扮');
+}
+
+export async function equipCosmetic(
+  itemType: 'cape' | 'trail' | 'title',
+  itemId: string | null,
+): Promise<AuthProfile> {
+  if (isTauriRuntime()) {
+    return invoke<AuthProfile>('equip_cosmetic', { itemType, itemId });
+  }
+  throw new Error('请在 Tauri 客户端中装备装扮');
 }
 
 export async function prepareAndSync(

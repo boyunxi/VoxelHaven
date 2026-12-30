@@ -33,6 +33,7 @@ fn resolve_launch_profile(
             uuid: "9b2f5a107c4e4b3a8e21102030405060".to_string(),
             access_token: "dry-run-token".to_string(),
             yggdrasil_url: Some(format!("{}/api/yggdrasil", panel_url.trim_end_matches('/'))),
+            ..create_offline_profile(user)
         });
     }
     if let Some(pass) = pass_arg.filter(|p| !p.is_empty()) {
@@ -261,6 +262,7 @@ mod tests {
             uuid: "9b2f5a107c4e4b3a8e21102030405060".to_string(),
             access_token: "dry-run-token".to_string(),
             yggdrasil_url: Some("http://127.0.0.1:3800/api/yggdrasil".to_string()),
+            ..create_offline_profile("SteveAdmin")
         };
         assert!(resolve_launch_profile(
             "yggdrasil",
