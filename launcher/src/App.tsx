@@ -6,11 +6,14 @@ import {
   Play,
   RefreshCw,
   Shield,
+  Sparkles,
   Square,
   User,
+  UserPlus,
   Wrench,
 } from 'lucide-react';
 import LogConsole from './components/LogConsole';
+import ShopDrawer from './components/ShopDrawer';
 import {
   detectJavaRuntimes,
   fetchManifest,
@@ -24,8 +27,11 @@ import {
   onGameState,
   oneClickLaunch,
   prepareAndSync,
+  refreshPlayerProfile,
+  registerAccount,
   saveLauncherState,
   stopGame,
+  updatePlayerProfile,
   type AuthProfile,
   type BootstrapProgress,
   type DistributionManifest,
@@ -43,19 +49,24 @@ const THEMES = [
   { id: 'EMERALD_VALE', label: '翡翠' },
 ] as const;
 
+type AccountTab = 'yggdrasil' | 'register' | 'offline';
+
 export default function App() {
   const [panelUrl, setPanelUrl] = useState('http://127.0.0.1:3800');
   const [loader, setLoader] = useState<LoaderKind>('hybrid');
   const [theme, setTheme] = useState('CLASSIC_OAK');
   const [memoryMb, setMemoryMb] = useState(4096);
   const [serverAddress, setServerAddress] = useState('127.0.0.1:25565');
-  const [autoConnect, setAutoConnect] = useState(false);
+  const [autoConnect, setAutoConnect] = useState(true);
   const [javaPath, setJavaPath] = useState('');
   const [javaReport, setJavaReport] = useState<JavaDetectionReport | null>(null);
-  const [mode, setMode] = useState<'offline' | 'yggdrasil'>('offline');
+  const [mode, setMode] = useState<AccountTab>('yggdrasil');
   const [username, setUsername] = useState('VoxelPlayer');
+  const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
   const [profile, setProfile] = useState<AuthProfile | null>(null);
+  const [shopOpen, setShopOpen] = useState(false);
+  const [nickDraft, setNickDraft] = useState('');
   const [manifest, setManifest] = useState<DistributionManifest | null>(null);
   const [runtimeSummary, setRuntimeSummary] = useState<RuntimeSummary | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -84,11 +95,20 @@ export default function App() {
       setTheme(s.theme);
       setMemoryMb(s.memoryMb);
       setServerAddress(s.serverAddress);
-      setAutoConnect(Boolean(s.autoConnect));
+      setAutoConnect(s.autoConnect !== false);
       setJavaPath(s.javaPath || '');
       setProfile(s.profile);
-      setUsername(s.profile?.username || 'VoxelPlayer');
-      setMode(s.profile?.mode || 'offline');
+      setUsername(s.profile?.displayName || s.profile?.username || 'VoxelPlayer');
+      setNickDraft(s.profile?.displayName || '');
+      setMode(s.profile?.mode === 'yggdrasil' ? 'yggdrasil' : 'offline');
+      if (s.profile?.mode === 'yggdrasil' && isTauriRuntime()) {
+        refreshPlayerProfile()
+          .then((fresh) => {
+            setProfile(fresh);
+            setNickDraft(fresh.displayName || '');
+          })
+          .catch(() => {});
+      }
     });
     detectJavaRuntimes().then(setJavaReport).catch(() => {});
     getGameLogs().then(setLogs).catch(() => {});
@@ -146,24 +166,47 @@ export default function App() {
     }
   };
 
-  const handleLogin = async () => {
+  const handleLoginOrRegister = async () => {
     try {
-      setStatusMsg('正在验证账号...');
       await persistCurrentSettings();
-      const next = await loginAccount(mode, username, password);
-      setProfile(next);
-      setStatusMsg(
-        `已切换账号: ${next.username} (${next.mode === 'yggdrasil' ? 'Yggdrasil 外置' : '离线'})`,
-      );
+      if (mode === 'register') {
+        setStatusMsg('正在注册并创建中文昵称...');
+        const next = await registerAccount(username, displayName, password);
+        setProfile(next);
+        setNickDraft(next.displayName || next.username);
+        setMode('yggdrasil');
+        setStatusMsg(
+          `注册成功并自动登录：${next.displayName || next.username} (协议 ID: ${next.username} · 初始星币 ${next.starCoins})`,
+        );
+      } else {
+        setStatusMsg('正在验证账号...');
+        const next = await loginAccount(mode, username, password);
+        setProfile(next);
+        setNickDraft(next.displayName || next.username);
+        setStatusMsg(
+          `已登录: ${next.displayName || next.username} (${next.mode === 'yggdrasil' ? `外置 · ${next.starCoins} 星币` : '离线'})`,
+        );
+      }
     } catch (e: unknown) {
-      setStatusMsg(`登录失败: ${String(e)}`);
+      setStatusMsg(`${mode === 'register' ? '注册' : '登录'}失败: ${String(e)}`);
+    }
+  };
+
+  const handleUpdateChineseNick = async () => {
+    if (!nickDraft.trim()) return;
+    try {
+      const next = await updatePlayerProfile(nickDraft.trim(), undefined);
+      setProfile(next);
+      setStatusMsg(`中文昵称已更新为「${next.displayName}」（已同步到游戏服务端）`);
+    } catch (e: unknown) {
+      setStatusMsg(`改名失败: ${String(e)}`);
     }
   };
 
   const handlePrepare = async () => {
     try {
       setBusy('prepare');
-      setStatusMsg('正在准备 MC 1.21.1 运行时与校验模组...');
+      setStatusMsg('正在准备 MC 1.21.1 运行时并同步服务端必需模组...');
       await persistCurrentSettings();
       const res = await prepareAndSync(loader);
       setManifest(res.manifest);
@@ -182,13 +225,13 @@ export default function App() {
   const handleOneClickLaunch = async () => {
     try {
       setBusy('launch');
-      setStatusMsg(`正在准备并一键启动 ${loader.toUpperCase()} 1.21.1...`);
+      setStatusMsg(`正在自动拉取服务端模组并一键直连 ${loader.toUpperCase()} 1.21.1...`);
       await persistCurrentSettings();
       const res = await oneClickLaunch(loader);
       setRuntimeSummary(res.runtime);
       setLaunchCmd(res.launchCommand);
       setStatusMsg(
-        `已拉起游戏进程 PID ${res.pid} (${res.runtime.versionId})，实时日志流已连接`,
+        `已拉起游戏进程 PID ${res.pid} (${res.runtime.versionId})${autoConnect ? ` · 直连 ${serverAddress}` : ''}`,
       );
     } catch (e: unknown) {
       setStatusMsg(`启动失败: ${String(e)}`);
@@ -215,6 +258,8 @@ export default function App() {
     : recJava.majorVersion === 21
       ? '#53e08e'
       : '#fbbf24';
+  const serverLiveModsCount =
+    manifest?.mods?.filter((m) => m.source === 'server-live').length ?? 0;
 
   return (
     <div className="min-h-screen flex items-center justify-center p-4">
@@ -238,10 +283,10 @@ export default function App() {
               </span>
             </div>
             <p className="text-xs mt-1" style={{ color: 'var(--muted)' }}>
-              原生跨平台定制启动器 · MC 1.21.1 + NeoForge/Fabric 运行时自动拉取与真·一键进游戏
+              中文昵称注册登录 · 统一星币披风商城 · 自动拉取服务端必需模组并直连进服
             </p>
           </div>
-          <div className="flex gap-1.5">
+          <div className="flex items-center gap-1.5">
             {THEMES.map((t) => (
               <button
                 key={t.id}
@@ -340,51 +385,124 @@ export default function App() {
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-          {/* Account Card */}
-          <div className="pixel-well p-3.5 space-y-2.5">
-            <div className="text-xs font-semibold flex items-center gap-1.5" style={{ color: 'var(--muted)' }}>
-              <User className="w-3.5 h-3.5" /> 玩家账号与 Yggdrasil 登录
+          {/* Account Card: Login / Register (Chinese Name) / StarCoin Shop */}
+          <div className="pixel-well p-3.5 space-y-2">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-semibold flex items-center gap-1.5" style={{ color: 'var(--muted)' }}>
+                <User className="w-3.5 h-3.5" /> 玩家账号与中文昵称
+              </div>
+              {profile?.mode === 'yggdrasil' && (
+                <button
+                  onClick={() => setShopOpen(true)}
+                  className="pixel-btn-accent px-2 py-0.5 text-[10.5px] flex items-center gap-1"
+                >
+                  <Sparkles className="w-3 h-3" /> 商城 · {profile.starCoins} 币
+                </button>
+              )}
             </div>
-            <div className="flex gap-2">
-              <button
-                onClick={() => setMode('offline')}
-                className={`flex-1 py-1.5 text-xs ${mode === 'offline' ? 'pixel-btn-accent' : 'pixel-btn'}`}
-              >
-                离线模式
-              </button>
+
+            <div className="flex gap-1.5">
               <button
                 onClick={() => setMode('yggdrasil')}
-                className={`flex-1 py-1.5 text-xs flex items-center justify-center gap-1 ${
+                className={`flex-1 py-1 text-[11px] flex items-center justify-center gap-1 ${
                   mode === 'yggdrasil' ? 'pixel-btn-accent' : 'pixel-btn'
                 }`}
               >
-                <Shield className="w-3 h-3" /> 外置登录（自动缓存 Authlib）
+                <Shield className="w-3 h-3" /> 登录
+              </button>
+              <button
+                onClick={() => setMode('register')}
+                className={`flex-1 py-1 text-[11px] flex items-center justify-center gap-1 ${
+                  mode === 'register' ? 'pixel-btn-accent' : 'pixel-btn'
+                }`}
+              >
+                <UserPlus className="w-3 h-3" /> 注册
+              </button>
+              <button
+                onClick={() => setMode('offline')}
+                className={`flex-1 py-1 text-[11px] ${
+                  mode === 'offline' ? 'pixel-btn-accent' : 'pixel-btn'
+                }`}
+              >
+                离线
               </button>
             </div>
-            <input
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder="玩家用户名"
-              className="w-full px-2.5 py-1.5 text-xs bg-black/30 border border-black outline-none"
-            />
-            {mode === 'yggdrasil' && (
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Yggdrasil 账号密码"
-                className="w-full px-2.5 py-1.5 text-xs bg-black/30 border border-black outline-none"
-              />
+
+            {mode === 'register' ? (
+              <>
+                <input
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  placeholder="中文昵称（必填，如：星辰旅人）"
+                  className="w-full px-2.5 py-1.5 text-xs bg-black/30 border border-black outline-none"
+                />
+                <input
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="英文游戏 ID（可选，留空自动生成 vh_xxxx）"
+                  className="w-full px-2.5 py-1.5 text-xs bg-black/30 border border-black outline-none"
+                />
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="登录密码（至少 6 位）"
+                  className="w-full px-2.5 py-1.5 text-xs bg-black/30 border border-black outline-none"
+                />
+              </>
+            ) : (
+              <>
+                <input
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder={mode === 'yggdrasil' ? '中文昵称或英文游戏 ID' : '离线玩家名'}
+                  className="w-full px-2.5 py-1.5 text-xs bg-black/30 border border-black outline-none"
+                />
+                {mode === 'yggdrasil' && (
+                  <input
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Yggdrasil 账号密码"
+                    className="w-full px-2.5 py-1.5 text-xs bg-black/30 border border-black outline-none"
+                  />
+                )}
+              </>
             )}
-            <button onClick={handleLogin} className="w-full pixel-btn py-1.5 text-xs">
-              保存账号 ({profile?.username || username})
+
+            <button onClick={handleLoginOrRegister} className="w-full pixel-btn py-1.5 text-xs">
+              {mode === 'register'
+                ? '注册并自动登录（送 100 星币）'
+                : `登录 / 切换账号 (${profile?.displayName || profile?.username || username})`}
             </button>
+
+            {profile?.mode === 'yggdrasil' && (
+              <div className="flex items-center gap-1.5 pt-1">
+                <input
+                  value={nickDraft}
+                  onChange={(e) => setNickDraft(e.target.value)}
+                  placeholder="修改游戏内中文昵称"
+                  className="flex-1 px-2 py-1 text-[11px] bg-black/35 border border-black outline-none"
+                />
+                <button
+                  onClick={handleUpdateChineseNick}
+                  className="pixel-btn px-2 py-1 text-[11px] whitespace-nowrap"
+                >
+                  改名
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Memory & Server */}
           <div className="pixel-well p-3.5 space-y-2">
-            <div className="text-xs font-semibold" style={{ color: 'var(--muted)' }}>
-              JVM 内存与分发/直连地址
+            <div className="text-xs font-semibold flex items-center justify-between" style={{ color: 'var(--muted)' }}>
+              <span>JVM 内存与分发/直连地址</span>
+              {manifest?.serverLiveOnline && (
+                <span className="text-[10px] px-1.5 py-0.5 border border-black" style={{ color: '#53e08e' }}>
+                  服务端模组实时在线
+                </span>
+              )}
             </div>
             <div>
               <div className="flex justify-between text-xs mb-1">
@@ -417,18 +535,19 @@ export default function App() {
               <label
                 className="text-[11px] flex items-center gap-1 whitespace-nowrap cursor-pointer"
                 style={{ color: 'var(--muted)' }}
-                title="勾选后传入 --quickPlayMultiplayer 跳过主菜单直接连服"
+                title="默认开启：启动后自动拉取必需模组并直连服务器"
               >
                 <input
                   type="checkbox"
                   checked={autoConnect}
                   onChange={(e) => setAutoConnect(e.target.checked)}
                 />
-                启动直连
+                自动直连
               </label>
             </div>
             <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
-              远端清单模组数: {manifest?.mods?.length ?? 0} 个 · 版本 v{manifest?.manifestVersion ?? '1.1.0'}
+              必装/分发模组: {manifest?.mods?.length ?? 0} 个
+              {serverLiveModsCount > 0 ? `（含服务端实时拉取 ${serverLiveModsCount} 个）` : ''}
             </div>
             {manifest?.mods && manifest.mods.length > 0 && (
               <div className="flex flex-wrap gap-1">
@@ -437,10 +556,17 @@ export default function App() {
                     key={m.id}
                     className="text-[10px] px-1.5 py-0.5 border border-black bg-black/35 font-mono"
                     title={m.fileName}
+                    style={
+                      m.source === 'server-live'
+                        ? { borderColor: 'var(--accent)', color: 'var(--accent)' }
+                        : undefined
+                    }
                   >
-                    {m.modLoader === 'hybrid-core'
-                      ? 'CORE'
-                      : (m.modLoader || 'MOD').toUpperCase()}
+                    {m.source === 'server-live'
+                      ? 'SERVER'
+                      : m.modLoader === 'hybrid-core'
+                        ? 'CORE'
+                        : (m.modLoader || 'MOD').toUpperCase()}
                     : {m.id}
                   </span>
                 ))}
@@ -473,8 +599,10 @@ export default function App() {
                 <Play className="w-4 h-4" />
               )}
               {busy === 'launch'
-                ? '正在拉取运行时并启动游戏...'
-                : `真·一键进游戏 (${loader.toUpperCase()} 1.21.1)`}
+                ? '正在拉取服务端模组并启动...'
+                : autoConnect
+                  ? `一键同步模组并直连进服 (${loader.toUpperCase()})`
+                  : `真·一键进游戏 (${loader.toUpperCase()} 1.21.1)`}
             </button>
           )}
           <button
@@ -533,6 +661,18 @@ export default function App() {
           onClearLogs={() => setLogs([])}
         />
       </div>
+
+      {shopOpen && profile && (
+        <ShopDrawer
+          profile={profile}
+          panelUrl={panelUrl}
+          onProfileUpdate={(next) => {
+            setProfile(next);
+            setNickDraft(next.displayName || next.username);
+          }}
+          onClose={() => setShopOpen(false)}
+        />
+      )}
     </div>
   );
 }

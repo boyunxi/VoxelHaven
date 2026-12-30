@@ -2,6 +2,7 @@ use md5::{Digest, Md5};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -12,6 +13,53 @@ pub struct AuthProfile {
     pub access_token: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yggdrasil_url: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub title_color: Option<String>,
+    #[serde(default)]
+    pub star_coins: i64,
+    #[serde(default)]
+    pub owned_cosmetics: Vec<String>,
+    #[serde(default)]
+    pub equipped_cape_id: Option<String>,
+    #[serde(default)]
+    pub equipped_trail_id: Option<String>,
+    #[serde(default)]
+    pub skin_url: Option<String>,
+    #[serde(default)]
+    pub cape_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CosmeticItem {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub item_type: String,
+    pub name: String,
+    pub description: String,
+    pub price: i64,
+    pub preview_color: String,
+    pub accent_color: String,
+    #[serde(default)]
+    pub texture_url: Option<String>,
+    #[serde(default)]
+    pub particle_key: Option<String>,
+    #[serde(default)]
+    pub title_text: Option<String>,
+    #[serde(default)]
+    pub title_color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CosmeticsCatalog {
+    pub capes: Vec<CosmeticItem>,
+    pub trails: Vec<CosmeticItem>,
+    pub titles: Vec<CosmeticItem>,
 }
 
 /// Deterministic Minecraft Offline UUID v3 (matches Mojang Java implementation).
@@ -33,6 +81,15 @@ pub fn create_offline_profile(username: &str) -> AuthProfile {
         uuid: offline_uuid(final_name),
         access_token: "0".to_string(),
         yggdrasil_url: None,
+        display_name: Some(final_name.to_string()),
+        title: Some("离线旅人".to_string()),
+        title_color: Some("7".to_string()),
+        star_coins: 0,
+        owned_cosmetics: Vec::new(),
+        equipped_cape_id: None,
+        equipped_trail_id: None,
+        skin_url: None,
+        cape_url: None,
     }
 }
 
@@ -42,20 +99,75 @@ struct AuthAgentProfile {
     name: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VoxelHavenAccountMeta {
+    pub display_name: Option<String>,
+    pub title: Option<String>,
+    pub title_color: Option<String>,
+    #[serde(default)]
+    pub star_coins: i64,
+    #[serde(default)]
+    pub owned_cosmetics: Vec<String>,
+    pub equipped_cape_id: Option<String>,
+    pub equipped_trail_id: Option<String>,
+    pub skin_url: Option<String>,
+    pub cape_url: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct YggdrasilAuthResponse {
     access_token: String,
     selected_profile: AuthAgentProfile,
+    #[serde(default)]
+    voxelhaven: Option<VoxelHavenAccountMeta>,
 }
 
-pub fn login_yggdrasil(panel_url: &str, username: &str, password: &str) -> Result<AuthProfile, String> {
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterAccountResponse {
+    username: String,
+    uuid_no_dash: String,
+    access_token: String,
+    yggdrasil_url: String,
+    #[serde(default)]
+    voxelhaven: Option<VoxelHavenAccountMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileActionResponse {
+    profile: VoxelHavenAccountMeta,
+}
+
+fn http_client() -> Result<Client, String> {
+    Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+}
+
+fn apply_meta(profile: &mut AuthProfile, meta: VoxelHavenAccountMeta) {
+    profile.display_name = meta.display_name.or_else(|| Some(profile.username.clone()));
+    profile.title = meta.title;
+    profile.title_color = meta.title_color;
+    profile.star_coins = meta.star_coins;
+    profile.owned_cosmetics = meta.owned_cosmetics;
+    profile.equipped_cape_id = meta.equipped_cape_id;
+    profile.equipped_trail_id = meta.equipped_trail_id;
+    profile.skin_url = meta.skin_url;
+    profile.cape_url = meta.cape_url;
+}
+
+pub fn login_yggdrasil(
+    panel_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<AuthProfile, String> {
     let ygg_url = format!("{}/api/yggdrasil", panel_url.trim_end_matches('/'));
     let endpoint = format!("{ygg_url}/authserver/authenticate");
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+    let client = http_client()?;
 
     let resp = client
         .post(&endpoint)
@@ -78,11 +190,191 @@ pub fn login_yggdrasil(panel_url: &str, username: &str, password: &str) -> Resul
         .json()
         .map_err(|e| format!("解析登录响应失败: {e}"))?;
 
-    Ok(AuthProfile {
+    let mut profile = AuthProfile {
         mode: "yggdrasil".to_string(),
         username: data.selected_profile.name,
         uuid: data.selected_profile.id,
         access_token: data.access_token,
         yggdrasil_url: Some(ygg_url),
-    })
+        display_name: None,
+        title: None,
+        title_color: None,
+        star_coins: 0,
+        owned_cosmetics: Vec::new(),
+        equipped_cape_id: None,
+        equipped_trail_id: None,
+        skin_url: None,
+        cape_url: None,
+    };
+    if let Some(meta) = data.voxelhaven {
+        apply_meta(&mut profile, meta);
+    }
+    Ok(profile)
+}
+
+pub fn register_account(
+    panel_url: &str,
+    username: Option<&str>,
+    display_name: Option<&str>,
+    password: &str,
+) -> Result<AuthProfile, String> {
+    let endpoint = format!("{}/api/accounts/register", panel_url.trim_end_matches('/'));
+    let client = http_client()?;
+    let resp = client
+        .post(&endpoint)
+        .json(&json!({
+            "username": username.unwrap_or("").trim(),
+            "displayName": display_name.unwrap_or("").trim(),
+            "password": password,
+        }))
+        .send()
+        .map_err(|e| format!("请求注册服务失败 ({endpoint}): {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().unwrap_or_default();
+        return Err(format!("注册失败 (HTTP {status}): {text}"));
+    }
+
+    let data: RegisterAccountResponse = resp
+        .json()
+        .map_err(|e| format!("解析注册响应失败: {e}"))?;
+
+    let mut profile = AuthProfile {
+        mode: "yggdrasil".to_string(),
+        username: data.username,
+        uuid: data.uuid_no_dash,
+        access_token: data.access_token,
+        yggdrasil_url: Some(data.yggdrasil_url),
+        display_name: None,
+        title: None,
+        title_color: None,
+        star_coins: 100,
+        owned_cosmetics: Vec::new(),
+        equipped_cape_id: None,
+        equipped_trail_id: None,
+        skin_url: None,
+        cape_url: None,
+    };
+    if let Some(meta) = data.voxelhaven {
+        apply_meta(&mut profile, meta);
+    }
+    Ok(profile)
+}
+
+pub fn fetch_player_profile(panel_url: &str, current: &AuthProfile) -> Result<AuthProfile, String> {
+    let endpoint = format!("{}/api/player/me", panel_url.trim_end_matches('/'));
+    let client = http_client()?;
+    let resp = client
+        .get(&endpoint)
+        .bearer_auth(&current.access_token)
+        .send()
+        .map_err(|e| format!("刷新玩家信息失败 ({endpoint}): {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("刷新玩家信息失败 (HTTP {})", resp.status()));
+    }
+    let meta: VoxelHavenAccountMeta = resp
+        .json()
+        .map_err(|e| format!("解析玩家信息失败: {e}"))?;
+    let mut updated = current.clone();
+    apply_meta(&mut updated, meta);
+    Ok(updated)
+}
+
+pub fn update_player_profile(
+    panel_url: &str,
+    current: &AuthProfile,
+    display_name: Option<&str>,
+    title: Option<&str>,
+) -> Result<AuthProfile, String> {
+    let endpoint = format!("{}/api/player/profile", panel_url.trim_end_matches('/'));
+    let client = http_client()?;
+    let resp = client
+        .patch(&endpoint)
+        .bearer_auth(&current.access_token)
+        .json(&json!({
+            "displayName": display_name,
+            "title": title,
+        }))
+        .send()
+        .map_err(|e| format!("更新玩家资料失败: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().unwrap_or_default();
+        return Err(format!("更新玩家资料失败 (HTTP {status}): {text}"));
+    }
+    let data: ProfileActionResponse = resp
+        .json()
+        .map_err(|e| format!("解析更新响应失败: {e}"))?;
+    let mut updated = current.clone();
+    apply_meta(&mut updated, data.profile);
+    Ok(updated)
+}
+
+pub fn fetch_shop_catalog(panel_url: &str) -> Result<CosmeticsCatalog, String> {
+    let endpoint = format!("{}/api/shop/catalog", panel_url.trim_end_matches('/'));
+    let client = http_client()?;
+    let resp = client
+        .get(&endpoint)
+        .send()
+        .map_err(|e| format!("获取装扮商城失败 ({endpoint}): {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("获取装扮商城失败 (HTTP {})", resp.status()));
+    }
+    resp.json::<CosmeticsCatalog>()
+        .map_err(|e| format!("解析商城清单失败: {e}"))
+}
+
+pub fn buy_cosmetic(
+    panel_url: &str,
+    current: &AuthProfile,
+    item_id: &str,
+    auto_equip: bool,
+) -> Result<AuthProfile, String> {
+    let endpoint = format!("{}/api/shop/buy", panel_url.trim_end_matches('/'));
+    let client = http_client()?;
+    let resp = client
+        .post(&endpoint)
+        .bearer_auth(&current.access_token)
+        .json(&json!({ "itemId": item_id, "autoEquip": auto_equip }))
+        .send()
+        .map_err(|e| format!("购买装扮失败: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().unwrap_or_default();
+        return Err(format!("购买失败 (HTTP {status}): {text}"));
+    }
+    let data: ProfileActionResponse = resp
+        .json()
+        .map_err(|e| format!("解析购买响应失败: {e}"))?;
+    let mut updated = current.clone();
+    apply_meta(&mut updated, data.profile);
+    Ok(updated)
+}
+
+pub fn equip_cosmetic(
+    panel_url: &str,
+    current: &AuthProfile,
+    item_type: &str,
+    item_id: Option<&str>,
+) -> Result<AuthProfile, String> {
+    let endpoint = format!("{}/api/shop/equip", panel_url.trim_end_matches('/'));
+    let client = http_client()?;
+    let resp = client
+        .post(&endpoint)
+        .bearer_auth(&current.access_token)
+        .json(&json!({ "type": item_type, "itemId": item_id }))
+        .send()
+        .map_err(|e| format!("装备装扮失败: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().unwrap_or_default();
+        return Err(format!("装备失败 (HTTP {status}): {text}"));
+    }
+    let data: ProfileActionResponse = resp
+        .json()
+        .map_err(|e| format!("解析装备响应失败: {e}"))?;
+    let mut updated = current.clone();
+    apply_meta(&mut updated, data.profile);
+    Ok(updated)
 }

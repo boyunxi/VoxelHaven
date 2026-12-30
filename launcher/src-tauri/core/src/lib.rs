@@ -442,4 +442,42 @@ mod tests {
         assert!(parse_hex_digest("zzzb3e7c8218de489a460a7a2bd9f0709aa3146cf", 40).is_none());
         assert!(parse_hex_digest("abcd", 64).is_none());
     }
+
+    #[test]
+    fn default_state_enables_auto_connect_and_parses_cosmetics() {
+        use super::state::LauncherState;
+        use super::yggdrasil::{AuthProfile, CosmeticsCatalog};
+
+        let def = LauncherState::default();
+        assert!(def.auto_connect);
+
+        let prof: AuthProfile = serde_json::from_str(
+            r#"{
+              "mode":"yggdrasil",
+              "username":"vh_12345678",
+              "uuid":"abc",
+              "accessToken":"tok",
+              "displayName":"星辰旅人",
+              "title":"初来乍到",
+              "starCoins":150,
+              "ownedCosmetics":["starlight_cape"],
+              "equippedCapeId":"starlight_cape"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(prof.display_name.as_deref(), Some("星辰旅人"));
+        assert_eq!(prof.star_coins, 150);
+        assert_eq!(prof.equipped_cape_id.as_deref(), Some("starlight_cape"));
+
+        let catalog: CosmeticsCatalog = serde_json::from_str(
+            r##"{
+              "capes":[{"id":"starlight_cape","type":"cape","name":"星辉旅人披风","description":"d","price":50,"previewColor":"#1b2848","accentColor":"#4ad7df","textureUrl":"http://127.0.0.1:3800/textures/a.png"}],
+              "trails":[],
+              "titles":[]
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(catalog.capes.len(), 1);
+        assert_eq!(catalog.capes[0].price, 50);
+    }
 }

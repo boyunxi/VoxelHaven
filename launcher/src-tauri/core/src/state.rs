@@ -28,7 +28,7 @@ impl Default for LauncherState {
             server_address: "127.0.0.1:25565".to_string(),
             theme: "CLASSIC_OAK".to_string(),
             java_path: None,
-            auto_connect: false,
+            auto_connect: true,
             profile: create_offline_profile("VoxelPlayer"),
         }
     }
