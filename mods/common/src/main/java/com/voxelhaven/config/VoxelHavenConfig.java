@@ -7,15 +7,17 @@ import com.voxelhaven.compat.PlatformServices;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.SecureRandom;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
 public class VoxelHavenConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
-    private static VoxelHavenConfig instance;
+    private static volatile VoxelHavenConfig instance;
 
     // Client visual & UI customization
     public String theme = ThemePreset.CLASSIC_OAK.id;
@@ -60,10 +62,17 @@ public class VoxelHavenConfig {
     public boolean quickToolsAllowEnderChest = true;
 
     public static VoxelHavenConfig get() {
-        if (instance == null) {
-            instance = load();
+        VoxelHavenConfig local = instance;
+        if (local == null) {
+            synchronized (VoxelHavenConfig.class) {
+                local = instance;
+                if (local == null) {
+                    local = load();
+                    instance = local;
+                }
+            }
         }
-        return instance;
+        return local;
     }
 
     public ThemePreset getThemePreset() {
@@ -141,7 +150,13 @@ public class VoxelHavenConfig {
         Path path = configPath();
         try {
             Files.createDirectories(path.getParent());
-            Files.writeString(path, GSON.toJson(this), StandardCharsets.UTF_8);
+            Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
+            Files.writeString(tmp, GSON.toJson(this), StandardCharsets.UTF_8);
+            try {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (IOException e) {
             VoxelHavenConstants.LOG.error("Failed to save {}: {}", path, e.getMessage());
         }

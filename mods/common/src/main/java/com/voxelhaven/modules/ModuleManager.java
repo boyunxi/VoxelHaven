@@ -18,6 +18,8 @@ import java.util.Map;
 
 public final class ModuleManager {
     private static final Map<String, IVoxelModule> MODULES = new LinkedHashMap<>();
+    /** Snapshot of enabled modules, rebuilt only on registration/toggle so hot events skip lookups. */
+    private static volatile IVoxelModule[] activeModules = new IVoxelModule[0];
 
     private ModuleManager() {
     }
@@ -38,6 +40,17 @@ public final class ModuleManager {
         MODULES.put(module.id(), module);
         VoxelHavenConfig cfg = VoxelHavenConfig.get();
         cfg.enabledModules.putIfAbsent(module.id(), module.defaultEnabled());
+        rebuildActiveModules();
+    }
+
+    private static void rebuildActiveModules() {
+        List<IVoxelModule> active = new ArrayList<>();
+        for (IVoxelModule mod : MODULES.values()) {
+            if (isEnabled(mod.id())) {
+                active.add(mod);
+            }
+        }
+        activeModules = active.toArray(new IVoxelModule[0]);
     }
 
     public static List<IVoxelModule> getAllModules() {
@@ -59,52 +72,46 @@ public final class ModuleManager {
         VoxelHavenConfig cfg = VoxelHavenConfig.get();
         cfg.setModuleEnabled(moduleId, enabled);
         cfg.save();
+        rebuildActiveModules();
         return true;
     }
 
     public static List<String> getActiveModuleIds() {
-        List<String> active = new ArrayList<>();
-        for (IVoxelModule mod : MODULES.values()) {
-            if (isEnabled(mod.id())) {
-                active.add(mod.id());
-            }
+        IVoxelModule[] active = activeModules;
+        List<String> ids = new ArrayList<>(active.length);
+        for (IVoxelModule mod : active) {
+            ids.add(mod.id());
         }
-        return active;
+        return ids;
     }
 
     public static void onServerStarting(MinecraftServer server) {
-        for (IVoxelModule mod : MODULES.values()) {
-            if (isEnabled(mod.id())) {
-                mod.onServerStarting(server);
-            }
+        for (IVoxelModule mod : activeModules) {
+            mod.onServerStarting(server);
         }
     }
 
     public static boolean onBlockBreak(ServerLevel level, ServerPlayer player, BlockPos pos, BlockState state) {
-        for (IVoxelModule mod : MODULES.values()) {
-            if (isEnabled(mod.id())) {
-                if (!mod.onBlockBreak(level, player, pos, state)) {
-                    return false;
-                }
+        for (IVoxelModule mod : activeModules) {
+            if (!mod.onBlockBreak(level, player, pos, state)) {
+                return false;
             }
         }
         return true;
     }
 
     public static boolean onPlayerDeath(ServerPlayer player, DamageSource source) {
-        for (IVoxelModule mod : MODULES.values()) {
-            if (isEnabled(mod.id())) {
-                if (!mod.onPlayerDeath(player, source)) {
-                    return false;
-                }
+        for (IVoxelModule mod : activeModules) {
+            if (!mod.onPlayerDeath(player, source)) {
+                return false;
             }
         }
         return true;
     }
 
     public static void handleQuickAction(ServerPlayer player, QuickActionPayload.Action action) {
-        for (IVoxelModule mod : MODULES.values()) {
-            if (isEnabled(mod.id()) && mod.handleQuickAction(player, action)) {
+        for (IVoxelModule mod : activeModules) {
+            if (mod.handleQuickAction(player, action)) {
                 return;
             }
         }

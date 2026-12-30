@@ -18,8 +18,10 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
@@ -29,9 +31,25 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 public class RealmDataStore {
-    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
+    private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
+
+    /** Single-threaded writer so disk I/O never blocks the server tick thread or serializes with handlers. */
+    private static final ExecutorService IO_WRITER = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "VoxelHaven-RealmDataStore-IO");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final ScheduledExecutorService RETRY_SCHEDULER = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "VoxelHaven-RealmDataStore-Retry");
+        t.setDaemon(true);
+        return t;
+    });
 
     public static class PlayerRecord {
         public String uuid;
@@ -96,10 +114,14 @@ public class RealmDataStore {
         public List<PendingSyncOp> pendingSyncOps = new ArrayList<>();
     }
 
+    private final MinecraftServer server;
     private final Path filePath;
     private RealmState state = new RealmState();
+    private boolean dirty = false;
+    private boolean flushScheduled = false;
 
     public RealmDataStore(MinecraftServer server) {
+        this.server = server;
         this.filePath = server.getWorldPath(LevelResource.ROOT).resolve("voxelhaven_realm.json");
         load();
     }
@@ -126,12 +148,100 @@ public class RealmDataStore {
         }
     }
 
-    public synchronized void save() {
+    /**
+     * Marks the in-memory state dirty and coalesces persistence into a single flush per server tick
+     * burst. Serialization happens on the server thread (consistent snapshot without blocking TCP
+     * handlers), while the disk write + atomic rename runs on the dedicated I/O thread.
+     */
+    public void save() {
+        boolean shouldSchedule;
+        synchronized (this) {
+            dirty = true;
+            shouldSchedule = !flushScheduled;
+            if (shouldSchedule) {
+                flushScheduled = true;
+            }
+        }
+        if (shouldSchedule) {
+            server.execute(this::flushOnServerThread);
+        }
+    }
+
+    private void flushOnServerThread() {
+        String json;
+        synchronized (this) {
+            flushScheduled = false;
+            if (!dirty) {
+                return;
+            }
+            dirty = false;
+            try {
+                json = GSON.toJson(state);
+            } catch (RuntimeException e) {
+                dirty = true;
+                VoxelHavenConstants.LOG.error("Failed to serialize realm data: {}", e.getMessage());
+                return;
+            }
+        }
+        enqueueDiskWrite(json);
+    }
+
+    /**
+     * Synchronously serializes and persists the latest state (used on server shutdown). Waits for
+     * the writer queue so previously queued snapshots can never overwrite this newer one.
+     */
+    public void flushSync() {
+        String json;
+        synchronized (this) {
+            flushScheduled = false;
+            dirty = false;
+            try {
+                json = GSON.toJson(state);
+            } catch (RuntimeException e) {
+                dirty = true;
+                VoxelHavenConstants.LOG.error("Failed to serialize realm data on flush: {}", e.getMessage());
+                return;
+            }
+        }
+        try {
+            IO_WRITER.submit(() -> writeJsonToDisk(json)).get(5, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            VoxelHavenConstants.LOG.warn("Failed to flush realm data to {}: {}", filePath, e.getMessage());
+        }
+    }
+
+    private void enqueueDiskWrite(String json) {
+        IO_WRITER.execute(() -> writeJsonToDisk(json));
+    }
+
+    private void writeJsonToDisk(String json) {
         try {
             Files.createDirectories(filePath.getParent());
-            Files.writeString(filePath, GSON.toJson(state), StandardCharsets.UTF_8);
+            Path tmp = filePath.resolveSibling(filePath.getFileName() + ".tmp");
+            Files.writeString(tmp, json, StandardCharsets.UTF_8);
+            try {
+                Files.move(tmp, filePath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, filePath, StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (IOException e) {
             VoxelHavenConstants.LOG.error("Failed to save realm data to {}: {}", filePath, e.getMessage());
+            boolean retry;
+            synchronized (this) {
+                dirty = true;
+                retry = !flushScheduled;
+                if (retry) {
+                    flushScheduled = true;
+                }
+            }
+            if (retry) {
+                RETRY_SCHEDULER.schedule(() -> {
+                    synchronized (this) {
+                        flushScheduled = false;
+                    }
+                    save();
+                }, 5, TimeUnit.SECONDS);
+            }
         }
     }
 
@@ -246,6 +356,11 @@ public class RealmDataStore {
 
     public synchronized Optional<PlayerRecord> findPlayerByUuid(UUID uuid) {
         return Optional.ofNullable(state.players.get(uuid.toString()));
+    }
+
+    /** Allocation-free lookup for hot paths (display name formatting, tab list, particle trails). */
+    public synchronized PlayerRecord getPlayerByUuid(UUID uuid) {
+        return uuid == null ? null : state.players.get(uuid.toString());
     }
 
     public synchronized Collection<PlayerRecord> getAllPlayers() {

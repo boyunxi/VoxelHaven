@@ -24,6 +24,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
@@ -38,6 +39,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
@@ -48,11 +50,14 @@ public class ServerBridgeHttp {
     private final MinecraftServer server;
     private final Deque<Map<String, Object>> logs = new ArrayDeque<>();
     private final double[] tickSamplesMs = new double[20];
+    private double tickSampleSumMs = 0;
+    private int tickSampleCount = 0;
     private int tickCursor = 0;
     private long lastTickNanos = System.nanoTime();
     private volatile double lastMspt = 12.0;
     private volatile double lastTps = 20.0;
     private HttpServer httpServer;
+    private ExecutorService bridgeExecutor;
 
     public ServerBridgeHttp(MinecraftServer server) {
         this.server = server;
@@ -105,15 +110,20 @@ public class ServerBridgeHttp {
             httpServer.createContext("/api/server-mods", ex -> handleAuth(ex, this::handleServerMods));
             httpServer.createContext("/api/personalization", ex -> handleAuth(ex, this::handlePersonalization));
             httpServer.createContext("/api/player/sync-account", ex -> handleAuth(ex, this::handlePlayerAccountSync));
-            httpServer.setExecutor(Executors.newFixedThreadPool(2, r -> {
-                Thread t = new Thread(r, "VoxelHaven-Bridge");
-                t.setDaemon(true);
-                return t;
-            }));
+            // Java 21 virtual threads: blocking handlers (mod downloads, command futures) never
+            // starve status/telemetry requests and add no thread-pool queue latency.
+            bridgeExecutor = Executors.newThreadPerTaskExecutor(
+                    Thread.ofVirtual().name("VoxelHaven-Bridge-", 0).factory()
+            );
+            httpServer.setExecutor(bridgeExecutor);
             httpServer.start();
             appendLog("INFO", "ServerBridge HTTP started on http://" + host + ":" + port + " (" + PlatformServices.PLATFORM.getPlatformName() + ")");
             VoxelHavenConstants.LOG.info("VoxelHaven ServerBridge listening on {}:{}", host, port);
         } catch (IOException | IllegalArgumentException e) {
+            if (bridgeExecutor != null) {
+                bridgeExecutor.shutdownNow();
+                bridgeExecutor = null;
+            }
             VoxelHavenConstants.LOG.warn("Could not start VoxelHaven ServerBridge on {}:{}: {}", host, port, e.getMessage(), e);
         }
     }
@@ -122,6 +132,10 @@ public class ServerBridgeHttp {
         if (httpServer != null) {
             httpServer.stop(0);
             httpServer = null;
+            if (bridgeExecutor != null) {
+                bridgeExecutor.shutdownNow();
+                bridgeExecutor = null;
+            }
             appendLog("INFO", "ServerBridge HTTP stopped");
         }
     }
@@ -131,18 +145,18 @@ public class ServerBridgeHttp {
         double deltaMs = (now - lastTickNanos) / 1_000_000.0;
         lastTickNanos = now;
         if (deltaMs > 0 && deltaMs < 10_000) {
-            tickSamplesMs[tickCursor] = deltaMs;
-            tickCursor = (tickCursor + 1) % tickSamplesMs.length;
-            double sum = 0;
-            int count = 0;
-            for (double v : tickSamplesMs) {
-                if (v > 0) {
-                    sum += v;
-                    count++;
-                }
+            // Rolling 20-sample average maintained incrementally (O(1) per tick instead of O(20)).
+            double evicted = tickSamplesMs[tickCursor];
+            if (evicted > 0) {
+                tickSampleSumMs -= evicted;
+            } else {
+                tickSampleCount++;
             }
-            if (count > 0) {
-                double avgIntervalMs = sum / count;
+            tickSamplesMs[tickCursor] = deltaMs;
+            tickSampleSumMs += deltaMs;
+            tickCursor = (tickCursor + 1) % tickSamplesMs.length;
+            if (tickSampleCount > 0) {
+                double avgIntervalMs = tickSampleSumMs / tickSampleCount;
                 lastTps = Math.min(20.0, Math.round((1000.0 / Math.max(50.0, avgIntervalMs)) * 100.0) / 100.0);
             }
         }
@@ -392,12 +406,13 @@ public class ServerBridgeHttp {
             return;
         }
         Path jar = opt.get();
-        byte[] bytes = Files.readAllBytes(jar);
+        // Stream the JAR instead of slurping tens of megabytes into the server heap per request.
+        long size = Files.size(jar);
         ex.getResponseHeaders().set("Content-Type", "application/java-archive");
         ex.getResponseHeaders().set("Content-Disposition", "attachment; filename=\"" + jar.getFileName() + "\"");
-        ex.sendResponseHeaders(200, bytes.length);
-        try (OutputStream os = ex.getResponseBody()) {
-            os.write(bytes);
+        ex.sendResponseHeaders(200, size);
+        try (InputStream in = Files.newInputStream(jar); OutputStream os = ex.getResponseBody()) {
+            in.transferTo(os);
         }
     }
 

@@ -119,7 +119,7 @@ public final class VoxelHavenCommon {
                 bridgeHttp = null;
             }
             if (dataStore != null) {
-                dataStore.save();
+                dataStore.flushSync();
                 dataStore = null;
             }
         });
