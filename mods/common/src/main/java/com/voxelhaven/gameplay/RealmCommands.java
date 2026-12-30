@@ -123,8 +123,12 @@ public final class RealmCommands {
                                             fromRec.starCoins -= amount;
                                             toRec.starCoins += amount;
                                             store.save();
-                                            PanelSyncClient.pushAccountSyncAsync(fromRec);
-                                            PanelSyncClient.pushAccountSyncAsync(toRec);
+                                            RealmDataStore.PendingSyncOp opFrom = PanelSyncClient.newOp(fromRec.uuid, "delta_coins");
+                                            opFrom.deltaCoins = -amount;
+                                            PanelSyncClient.enqueueAndFlush(from.server, opFrom);
+                                            RealmDataStore.PendingSyncOp opTo = PanelSyncClient.newOp(toRec.uuid, "delta_coins");
+                                            opTo.deltaCoins = amount;
+                                            PanelSyncClient.enqueueAndFlush(to.server, opTo);
                                             VoxelHavenCommon.syncPlayerProfile(from);
                                             VoxelHavenCommon.syncPlayerProfile(to);
                                             ctx.getSource().sendSuccess(() -> Component.literal("§a已向 §e" + to.getGameProfile().getName() + " §a转账 §6" + amount + " 星币"), false);
@@ -144,10 +148,14 @@ public final class RealmCommands {
                                     if (store == null) return 0;
                                     RealmDataStore.PlayerRecord rec = store.getOrCreatePlayer(player);
                                     rec.title = raw;
+                                    rec.equippedTitleId = null;
                                     store.save();
+                                    RealmDataStore.PendingSyncOp op = PanelSyncClient.newOp(rec.uuid, "title");
+                                    op.textValue = raw;
+                                    op.colorValue = rec.titleColor;
+                                    PanelSyncClient.enqueueAndFlush(player.server, op);
                                     ServerPersonalizationService.applyScoreboardTeam(player, rec);
                                     PlatformServices.EVENTS.refreshPlayerNames(player);
-                                    PanelSyncClient.pushAccountSyncAsync(rec);
                                     VoxelHavenCommon.syncPlayerProfile(player);
                                     ctx.getSource().sendSuccess(() -> Component.literal("§a已更新个性化称号为: §b[" + raw + "]"), false);
                                     return 1;
@@ -157,12 +165,12 @@ public final class RealmCommands {
                                 .executes(ctx -> {
                                     ServerPlayer player = ctx.getSource().getPlayerOrException();
                                     String raw = StringArgumentType.getString(ctx, "chineseName").trim();
-                                    String err = ServerPersonalizationService.setPlayerDisplayName(player, raw);
-                                    if (err != null) {
-                                        ctx.getSource().sendFailure(Component.literal(err));
-                                        return 0;
-                                    }
-                                    ctx.getSource().sendSuccess(() -> Component.literal("§a中文昵称已更新为: §e" + raw + " §7（已在 Tab、聊天与头顶同步）"), false);
+                                    CommandSourceStack src = ctx.getSource();
+                                    ServerPersonalizationService.requestSetPlayerDisplayName(
+                                            player,
+                                            raw,
+                                            msg -> src.sendSystemMessage(Component.literal(msg))
+                                    );
                                     return 1;
                                 })))
                 .then(Commands.literal("checkin").executes(ctx -> {
@@ -282,7 +290,9 @@ public final class RealmCommands {
                                                     RealmDataStore.PlayerRecord rec = store.getOrCreatePlayer(target);
                                                     rec.starCoins += coins;
                                                     store.save();
-                                                    PanelSyncClient.pushAccountSyncAsync(rec);
+                                                    RealmDataStore.PendingSyncOp op = PanelSyncClient.newOp(rec.uuid, "delta_coins");
+                                                    op.deltaCoins = coins;
+                                                    PanelSyncClient.enqueueAndFlush(target.server, op);
                                                     VoxelHavenCommon.syncPlayerProfile(target);
                                                     ctx.getSource().sendSuccess(() -> Component.literal(
                                                             "§a已发放 §6" + coins + " 星币 §a给 §e" + target.getGameProfile().getName()), true);

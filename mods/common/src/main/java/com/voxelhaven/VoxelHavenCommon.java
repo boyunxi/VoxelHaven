@@ -182,7 +182,9 @@ public final class VoxelHavenCommon {
         ServerLevel targetLevel = RealmCommands.findLevel(player, ws.dimension);
         rec.starCoins -= cost;
         dataStore.save();
-        PanelSyncClient.pushAccountSyncAsync(rec);
+        RealmDataStore.PendingSyncOp op = PanelSyncClient.newOp(rec.uuid, "delta_coins");
+        op.deltaCoins = -cost;
+        PanelSyncClient.enqueueAndFlush(player.server, op);
         RealmCommands.teleport(player, targetLevel, new BlockPos(ws.x, ws.y + 1, ws.z));
         player.displayClientMessage(Component.literal("§b[传送界碑] §a已传送至 §e" + ws.name + " §7(-" + cost + " 星币)"), true);
         syncPlayerProfile(player);

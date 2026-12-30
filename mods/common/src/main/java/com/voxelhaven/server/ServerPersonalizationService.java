@@ -22,8 +22,8 @@ import net.minecraft.world.scores.Scoreboard;
 
 import java.time.LocalDate;
 import java.util.ArrayList;
-import java.util.List;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 public final class ServerPersonalizationService {
@@ -143,34 +143,32 @@ public final class ServerPersonalizationService {
         sendWelcomeBanner(player, rec);
         sendTabListPacket(player.server, player, rec);
 
-        // Fetch authoritative Chinese name, StarCoins & cosmetics from Web Panel asynchronously.
+        // Drain any persisted offline outbox ops first, and never overwrite local state while ops are pending.
+        PanelSyncClient.flushOutboxAsync(player.server);
+
         String uuidStr = player.getUUID().toString();
+        if (store.hasPendingOpsFor(uuidStr)) {
+            return;
+        }
+
         PanelSyncClient.fetchAccountAsync(uuidStr).thenAccept(opt -> opt.ifPresent(snap -> {
             MinecraftServer srv = player.server;
             if (srv == null) return;
             srv.execute(() -> {
                 RealmDataStore ds = VoxelHavenCommon.getDataStore();
                 if (ds == null) return;
+                // Guard against race: if an op was queued while fetch was in-flight, keep local state!
+                if (ds.hasPendingOpsFor(uuidStr)) return;
                 RealmDataStore.PlayerRecord cur = ds.getOrCreatePlayer(player);
-                if (snap.displayName() != null && !snap.displayName().isBlank()) {
-                    cur.displayName = snap.displayName();
+                if (snap.version() > 0 && snap.version() < cur.syncedVersion) {
+                    return;
                 }
-                if (snap.title() != null && !snap.title().isBlank()) {
-                    cur.title = snap.title();
-                }
-                if (snap.titleColor() != null && !snap.titleColor().isBlank()) {
-                    cur.titleColor = snap.titleColor();
-                }
-                cur.starCoins = Math.max(0, snap.starCoins());
-                if (snap.ownedCosmetics() != null) {
-                    cur.ownedCosmetics = new ArrayList<>(snap.ownedCosmetics());
-                }
-                cur.equippedCapeId = snap.equippedCapeId();
-                cur.equippedTrailId = snap.equippedTrailId();
+                PanelSyncClient.applySnapshotToRecord(cur, snap);
                 ds.save();
                 applyScoreboardTeam(player, cur);
                 PlatformServices.EVENTS.refreshPlayerNames(player);
                 sendWelcomeBanner(player, cur);
+                sendTabListPacket(srv, player, cur);
                 VoxelHavenCommon.syncPlayerProfile(player);
             });
         }));
@@ -215,6 +213,13 @@ public final class ServerPersonalizationService {
                 }
             }
         }
+        // Retry any pending account-sync outbox ops every 100 ticks (~5 seconds)
+        if (tickCounter % 100 == 0) {
+            RealmDataStore store = VoxelHavenCommon.getDataStore();
+            if (store != null && store.hasAnyPendingOps()) {
+                PanelSyncClient.flushOutboxAsync(server);
+            }
+        }
     }
 
     public static void sendWelcomeBanner(ServerPlayer player, RealmDataStore.PlayerRecord rec) {
@@ -255,28 +260,71 @@ public final class ServerPersonalizationService {
                 .replace("{tps}", String.format("%.1f", tps));
     }
 
-    public static String setPlayerDisplayName(ServerPlayer player, String rawNick) {
+    /**
+     * Authoritatively validates Chinese nickname uniqueness & rename fee against the Web Account Center
+     * BEFORE mutating local state or deducting StarCoins.
+     */
+    public static void requestSetPlayerDisplayName(ServerPlayer player, String rawNick, Consumer<String> onMessage) {
         String err = validateDisplayName(rawNick);
-        if (err != null) return err;
+        if (err != null) {
+            onMessage.accept("§c" + err);
+            return;
+        }
         RealmDataStore store = VoxelHavenCommon.getDataStore();
-        if (store == null) return "数据存储未就绪。";
+        if (store == null) {
+            onMessage.accept("§c数据存储未就绪。");
+            return;
+        }
         String clean = rawNick.trim();
         if (store.isDisplayNameTaken(clean, player.getUUID())) {
-            return "该中文昵称已被其他玩家使用，请换一个。";
+            onMessage.accept("§c该中文昵称已被其他玩家使用，请换一个。");
+            return;
         }
         RealmDataStore.PlayerRecord rec = store.getOrCreatePlayer(player);
         int cost = Math.max(0, VoxelHavenConfig.get().nickChangeCostCoins);
         if (cost > 0 && rec.starCoins < cost) {
-            return "星币不足！改名需要 " + cost + " 星币，当前: " + rec.starCoins;
+            onMessage.accept("§c星币不足！改名需要 " + cost + " 星币，当前: " + rec.starCoins);
+            return;
         }
-        rec.starCoins -= cost;
-        rec.displayName = clean;
-        store.save();
-        applyScoreboardTeam(player, rec);
-        PlatformServices.EVENTS.refreshPlayerNames(player);
-        VoxelHavenCommon.syncPlayerProfile(player);
-        PanelSyncClient.pushAccountSyncAsync(rec);
-        return null;
+
+        if (!PanelSyncClient.isConfigured()) {
+            // Standalone server without Web Panel: apply locally.
+            rec.starCoins -= cost;
+            rec.displayName = clean;
+            store.save();
+            applyScoreboardTeam(player, rec);
+            PlatformServices.EVENTS.refreshPlayerNames(player);
+            VoxelHavenCommon.syncPlayerProfile(player);
+            onMessage.accept("§a中文昵称已更新为: §e" + clean + " §7（已在 Tab、聊天与头顶同步）");
+            return;
+        }
+
+        RealmDataStore.PendingSyncOp op = PanelSyncClient.newOp(player.getUUID().toString(), "nick");
+        op.textValue = clean;
+        op.costCoins = cost;
+
+        onMessage.accept("§7正在向账号中心校验中文昵称「" + clean + "」...");
+        MinecraftServer server = player.server;
+        PanelSyncClient.applyOpAsync(player.getUUID().toString(), op).thenAccept(res -> server.execute(() -> {
+            if (!res.isOk()) {
+                if (res.networkError() || res.statusCode() >= 500) {
+                    onMessage.accept("§c账号中心暂不可用，无法校验全局昵称唯一性，已取消改名（未扣星币）");
+                } else {
+                    onMessage.accept("§c改名失败: " + (res.errorMessage() != null ? res.errorMessage() : "昵称冲突或余额不足"));
+                }
+                return;
+            }
+            RealmDataStore ds = VoxelHavenCommon.getDataStore();
+            if (ds == null) return;
+            RealmDataStore.PlayerRecord cur = ds.getOrCreatePlayer(player);
+            PanelSyncClient.applySnapshotToRecord(cur, res.account());
+            ds.save();
+            applyScoreboardTeam(player, cur);
+            PlatformServices.EVENTS.refreshPlayerNames(player);
+            sendTabListPacket(server, player, cur);
+            VoxelHavenCommon.syncPlayerProfile(player);
+            onMessage.accept("§a中文昵称已更新为: §e" + cur.displayName + " §7（已同步账号中心，Tab/聊天/头顶已刷新）");
+        }));
     }
 
     public static String performDailyCheckin(ServerPlayer player) {
@@ -295,9 +343,13 @@ public final class ServerPersonalizationService {
         int total = base + bonus;
         rec.starCoins += total;
         store.save();
+
+        RealmDataStore.PendingSyncOp op = PanelSyncClient.newOp(rec.uuid, "delta_coins");
+        op.deltaCoins = total;
+        PanelSyncClient.enqueueAndFlush(player.server, op);
+
         player.level().playSound(null, player.blockPosition(), SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 0.55f, 1.3f);
         VoxelHavenCommon.syncPlayerProfile(player);
-        PanelSyncClient.pushAccountSyncAsync(rec);
         return "§a签到成功！获得 §6+" + total + " 星币 §7(连续 " + rec.checkinStreak + " 天，加成 +" + bonus + ")";
     }
 
@@ -325,13 +377,18 @@ public final class ServerPersonalizationService {
             case TITLE -> {
                 rec.title = item.titleText();
                 rec.titleColor = item.titleColor();
+                rec.equippedTitleId = item.id();
             }
         }
         store.save();
+
+        RealmDataStore.PendingSyncOp op = PanelSyncClient.newOp(rec.uuid, "buy");
+        op.itemId = item.id();
+        PanelSyncClient.enqueueAndFlush(player.server, op);
+
         applyScoreboardTeam(player, rec);
         PlatformServices.EVENTS.refreshPlayerNames(player);
         VoxelHavenCommon.syncPlayerProfile(player);
-        PanelSyncClient.pushAccountSyncAsync(rec);
         player.level().playSound(null, player.blockPosition(), SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, SoundSource.PLAYERS, 0.5f, 1.2f);
         return "§a成功购买并装备「§e" + item.name() + "§a」(-" + item.price() + " 星币)！";
     }
@@ -361,38 +418,49 @@ public final class ServerPersonalizationService {
                 }
             }
             case "title" -> {
-                if (clear) return "§c称号不可清空，可使用 /vh title 自定义";
-                Optional<ServerCosmeticsCatalog.Item> opt = ServerCosmeticsCatalog.find(itemId);
-                if (opt.isEmpty() || opt.get().type() != ServerCosmeticsCatalog.Type.TITLE
-                        || !rec.ownedCosmetics.contains(itemId)) {
-                    return "§c尚未购买该称号: " + itemId;
+                if (clear) {
+                    rec.title = "初来乍到";
+                    rec.titleColor = "b";
+                    rec.equippedTitleId = null;
+                } else {
+                    Optional<ServerCosmeticsCatalog.Item> opt = ServerCosmeticsCatalog.find(itemId);
+                    if (opt.isEmpty() || opt.get().type() != ServerCosmeticsCatalog.Type.TITLE
+                            || !rec.ownedCosmetics.contains(itemId)) {
+                        return "§c尚未购买该称号: " + itemId;
+                    }
+                    rec.title = opt.get().titleText();
+                    rec.titleColor = opt.get().titleColor();
+                    rec.equippedTitleId = itemId;
                 }
-                rec.title = opt.get().titleText();
-                rec.titleColor = opt.get().titleColor();
             }
             default -> {
                 return "§c不支持的装扮类型: " + type;
             }
         }
         store.save();
+
+        RealmDataStore.PendingSyncOp op = PanelSyncClient.newOp(rec.uuid, "equip");
+        op.itemType = type.toLowerCase();
+        op.itemId = clear ? null : itemId;
+        PanelSyncClient.enqueueAndFlush(player.server, op);
+
         applyScoreboardTeam(player, rec);
         PlatformServices.EVENTS.refreshPlayerNames(player);
         VoxelHavenCommon.syncPlayerProfile(player);
-        PanelSyncClient.pushAccountSyncAsync(rec);
         return clear ? "§a已卸下 " + type + " 装扮。" : "§a已装备: §e" + itemId + " §7（披风重进或刷新皮肤站后全服可见）";
     }
 
     public static void handleCosmeticAction(ServerPlayer player, String action, String targetId) {
+        if ("nick".equals(action)) {
+            requestSetPlayerDisplayName(player, targetId, msg -> player.displayClientMessage(Component.literal(msg), false));
+            return;
+        }
         String reply = switch (action) {
             case "buy" -> buyCosmetic(player, targetId);
             case "equip_cape" -> equipCosmetic(player, "cape", targetId);
             case "equip_trail" -> equipCosmetic(player, "trail", targetId);
             case "equip_title" -> equipCosmetic(player, "title", targetId);
             case "checkin" -> performDailyCheckin(player);
-            case "nick" -> {
-                String err = setPlayerDisplayName(player, targetId);
-                yield err == null ? "§a中文昵称已更新为: §e" + targetId.trim() : "§c" + err;
-            }
             default -> "§c未知商城操作: " + action;
         };
         player.displayClientMessage(Component.literal(reply), false);

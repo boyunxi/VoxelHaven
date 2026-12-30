@@ -14,6 +14,7 @@ import com.voxelhaven.config.VoxelHavenConfig;
 import com.voxelhaven.gameplay.RealmDataStore;
 import com.voxelhaven.modules.IVoxelModule;
 import com.voxelhaven.modules.ModuleManager;
+import com.voxelhaven.server.PanelSyncClient;
 import com.voxelhaven.server.ServerModScanner;
 import com.voxelhaven.server.ServerPersonalizationService;
 import net.minecraft.commands.CommandSource;
@@ -373,7 +374,8 @@ public class ServerBridgeHttp {
 
     private void handleServerMods(HttpExchange ex) throws IOException {
         List<Map<String, Object>> mods = ServerModScanner.scanServerMods();
-        sendJson(ex, 200, Map.of("mods", mods));
+        List<Map<String, Object>> skipped = ServerModScanner.scanSkippedServerOnlyMods();
+        sendJson(ex, 200, Map.of("mods", mods, "skippedServerOnlyMods", skipped));
     }
 
     private void handleServerModDownload(HttpExchange ex) throws IOException {
@@ -497,7 +499,18 @@ public class ServerBridgeHttp {
         server.execute(() -> {
             RealmDataStore store = VoxelHavenCommon.getDataStore();
             if (store == null) return;
+            // Never overwrite local player state while unacknowledged outbox ops exist.
+            if (store.hasPendingOpsFor(uuid)) {
+                PanelSyncClient.flushOutboxAsync(server);
+                return;
+            }
             RealmDataStore.PlayerRecord rec = store.getOrCreateByUuid(uuid, fallbackName);
+            long incomingVersion = finalObj.has("version") && finalObj.get("version").isJsonPrimitive()
+                    ? finalObj.get("version").getAsLong()
+                    : 0L;
+            if (incomingVersion > 0 && incomingVersion < rec.syncedVersion) {
+                return;
+            }
             if (finalObj.has("displayName") && finalObj.get("displayName").isJsonPrimitive()) {
                 rec.displayName = finalObj.get("displayName").getAsString();
             }
@@ -506,6 +519,11 @@ public class ServerBridgeHttp {
             }
             if (finalObj.has("titleColor") && finalObj.get("titleColor").isJsonPrimitive()) {
                 rec.titleColor = finalObj.get("titleColor").getAsString();
+            }
+            if (finalObj.has("equippedTitleId")) {
+                rec.equippedTitleId = finalObj.get("equippedTitleId").isJsonNull()
+                        ? null
+                        : finalObj.get("equippedTitleId").getAsString();
             }
             if (finalObj.has("starCoins") && finalObj.get("starCoins").isJsonPrimitive()) {
                 rec.starCoins = Math.max(0, finalObj.get("starCoins").getAsInt());
@@ -526,6 +544,9 @@ public class ServerBridgeHttp {
                 rec.equippedTrailId = finalObj.get("equippedTrailId").isJsonNull()
                         ? null
                         : finalObj.get("equippedTrailId").getAsString();
+            }
+            if (incomingVersion > 0) {
+                rec.syncedVersion = incomingVersion;
             }
             store.save();
             for (ServerPlayer sp : server.getPlayerList().getPlayers()) {
