@@ -42,6 +42,11 @@ public class FabricPlatformHelper implements IPlatformHelper {
     }
 
     @Override
+    public Collection<String> getNativeModIds() {
+        return java.util.List.of();
+    }
+
+    @Override
     public Collection<String> getFabricModIds() {
         return FabricLoader.getInstance().getAllMods().stream()
                 .map(mod -> mod.getMetadata().getId())

@@ -89,6 +89,13 @@ public class NeoForgePlatformHelper implements IPlatformHelper {
 
     @Override
     public Collection<String> getNativeModIds() {
+        if (!isHybridMode()) {
+            return ModList.get().getMods().stream()
+                    .map(IModInfo::getModId)
+                    .filter(id -> !id.equals("minecraft") && !id.equals("neoforge"))
+                    .sorted()
+                    .toList();
+        }
         Set<String> fabricIds = Set.copyOf(getFabricModIds());
         return ModList.get().getMods().stream()
                 .map(IModInfo::getModId)

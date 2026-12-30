@@ -2,7 +2,9 @@ package com.voxelhaven.bridge;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import com.voxelhaven.VoxelHavenCommon;
@@ -59,7 +61,11 @@ public class ServerBridgeHttp {
         String env = System.getenv("VOXELHAVEN_BRIDGE_PORT");
         if (env != null && !env.isBlank()) {
             try {
-                return Integer.parseInt(env.trim());
+                int p = Integer.parseInt(env.trim());
+                if (p >= 1 && p <= 65535) {
+                    return p;
+                }
+                throw new NumberFormatException("port out of range");
             } catch (NumberFormatException ignored) {
                 VoxelHavenConstants.LOG.warn("Invalid VOXELHAVEN_BRIDGE_PORT '{}', falling back to config", env);
             }
@@ -97,8 +103,8 @@ public class ServerBridgeHttp {
             httpServer.start();
             appendLog("INFO", "ServerBridge HTTP started on http://" + host + ":" + port + " (" + PlatformServices.PLATFORM.getPlatformName() + ")");
             VoxelHavenConstants.LOG.info("VoxelHaven ServerBridge listening on {}:{}", host, port);
-        } catch (IOException e) {
-            VoxelHavenConstants.LOG.warn("Could not start VoxelHaven ServerBridge on {}:{}: {}", host, port, e.getMessage());
+        } catch (IOException | IllegalArgumentException e) {
+            VoxelHavenConstants.LOG.warn("Could not start VoxelHaven ServerBridge on {}:{}: {}", host, port, e.getMessage(), e);
         }
     }
 
@@ -242,10 +248,18 @@ public class ServerBridgeHttp {
             return;
         }
         String raw = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-        JsonObject obj = GSON.fromJson(raw, JsonObject.class);
-        if (obj == null || !obj.has("moduleId") || obj.get("moduleId").isJsonNull()
-                || !obj.has("enabled") || obj.get("enabled").isJsonNull()) {
-            sendJson(ex, 400, Map.of("error", "moduleId and enabled are required"));
+        JsonObject obj;
+        try {
+            JsonElement parsed = GSON.fromJson(raw, JsonElement.class);
+            obj = (parsed != null && parsed.isJsonObject()) ? parsed.getAsJsonObject() : null;
+        } catch (JsonParseException e) {
+            obj = null;
+        }
+        if (obj == null || !obj.has("moduleId") || !obj.get("moduleId").isJsonPrimitive()
+                || !obj.getAsJsonPrimitive("moduleId").isString()
+                || !obj.has("enabled") || !obj.get("enabled").isJsonPrimitive()
+                || !obj.getAsJsonPrimitive("enabled").isBoolean()) {
+            sendJson(ex, 400, Map.of("error", "Expected JSON object with string moduleId and boolean enabled"));
             return;
         }
         String moduleId = obj.get("moduleId").getAsString().trim();
@@ -270,9 +284,16 @@ public class ServerBridgeHttp {
             return;
         }
         String raw = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-        JsonObject obj = GSON.fromJson(raw, JsonObject.class);
-        if (obj == null || !obj.has("command") || obj.get("command").isJsonNull()) {
-            sendJson(ex, 400, Map.of("error", "command is required"));
+        JsonObject obj;
+        try {
+            JsonElement parsed = GSON.fromJson(raw, JsonElement.class);
+            obj = (parsed != null && parsed.isJsonObject()) ? parsed.getAsJsonObject() : null;
+        } catch (JsonParseException e) {
+            obj = null;
+        }
+        if (obj == null || !obj.has("command") || !obj.get("command").isJsonPrimitive()
+                || !obj.getAsJsonPrimitive("command").isString()) {
+            sendJson(ex, 400, Map.of("error", "Expected JSON object with string command"));
             return;
         }
         String cmd = obj.get("command").getAsString().trim();
