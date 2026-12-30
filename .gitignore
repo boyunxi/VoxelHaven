@@ -31,3 +31,6 @@ launcher/data/
 *.log
 .DS_Store
 Thumbs.db
+
+# Mod self-test runtime logs
+mods/*/logs/

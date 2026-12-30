@@ -116,33 +116,55 @@ motd=\u00A76VoxelHaven \u4F53\u7D20\u79D8\u5883 \u00A77\u00B7 \u590D\u53E4\u50CF
 server-port=25565
 max-players=40
 online-mode=false
-view-distance=10
-simulation-distance=8
+view-distance=8
+simulation-distance=6
 difficulty=normal
 enable-command-block=true
 spawn-protection=0
+max-tick-time=60000
+network-compression-threshold=256
+entity-broadcast-range-percentage=100
+EOF
+
+# 统一 JVM 调优参数（Aikar 风格 G1GC 低停顿配置，适配 Java 21 / MC 1.21.1）
+# 堆大小由 start.sh 的 SERVER_MEMORY（默认 4G）或 start.bat 的 MEM 变量控制，同时设置 -Xms/-Xmx
+cat > "$OUT/user_jvm_args.txt" <<'EOF'
+# VoxelHaven JVM 参数（G1GC 低停顿调优，堆大小请在 start.sh / start.bat 中调整）
+-XX:+UseG1GC
+-XX:+ParallelRefProcEnabled
+-XX:MaxGCPauseMillis=200
+-XX:+UnlockExperimentalVMOptions
+-XX:+DisableExplicitGC
+-XX:+AlwaysPreTouch
+-XX:G1NewSizePercent=30
+-XX:G1MaxNewSizePercent=40
+-XX:G1HeapRegionSize=8M
+-XX:G1ReservePercent=20
+-XX:G1HeapWastePercent=5
+-XX:G1MixedGCCountTarget=4
+-XX:InitiatingHeapOccupancyPercent=15
+-XX:G1MixedGCLiveThresholdPercent=90
+-XX:G1RSetUpdatingPauseTimePercent=5
+-XX:SurvivorRatio=32
+-XX:+PerfDisableSharedMem
+-XX:MaxTenuringThreshold=1
+-Dfile.encoding=UTF-8
 EOF
 
 if [[ "$LOADER" == "hybrid" || "$LOADER" == "neoforge" ]]; then
-  cat > "$OUT/user_jvm_args.txt" <<'EOF'
-# VoxelHaven NeoForge JVM 参数（可根据机器内存调整）
--Xms2G
--XX:+UseG1GC
-EOF
-
   cat > "$OUT/start.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 MEM="\${SERVER_MEMORY:-4G}"
 JAVA_BIN="\${JAVA_BIN:-java}"
-exec "\$JAVA_BIN" @user_jvm_args.txt -Xmx"\$MEM" @"libraries/net/neoforged/neoforge/${NEOFORGE_VERSION}/unix_args.txt" nogui "\$@"
+exec "\$JAVA_BIN" -Xms"\$MEM" -Xmx"\$MEM" @user_jvm_args.txt @"libraries/net/neoforged/neoforge/${NEOFORGE_VERSION}/unix_args.txt" nogui "\$@"
 EOF
   chmod +x "$OUT/start.sh"
 
   cat > "$OUT/start.bat" <<EOF
 @echo off
 set MEM=4G
-java @user_jvm_args.txt -Xmx%MEM% @"libraries/net/neoforged/neoforge/${NEOFORGE_VERSION}/win_args.txt" nogui %*
+java -Xms%MEM% -Xmx%MEM% @user_jvm_args.txt @"libraries/net/neoforged/neoforge/${NEOFORGE_VERSION}/win_args.txt" nogui %*
 pause
 EOF
 else
@@ -155,7 +177,7 @@ if [[ ! -f "\$JAR" ]]; then
   echo "请将 Minecraft 1.21.1 fabric 服务端核心放置于本目录并命名为 server.jar"
   exit 1
 fi
-exec java -Xms2G -Xmx"\$MEM" -XX:+UseG1GC -jar "\$JAR" nogui "\$@"
+exec java -Xms"\$MEM" -Xmx"\$MEM" @user_jvm_args.txt -jar "\$JAR" nogui "\$@"
 EOF
   chmod +x "$OUT/start.sh"
 
@@ -167,7 +189,7 @@ if not exist server.jar (
   pause
   exit /b 1
 )
-java -Xms2G -Xmx%MEM% -XX:+UseG1GC -jar server.jar nogui %*
+java -Xms%MEM% -Xmx%MEM% @user_jvm_args.txt -jar server.jar nogui %*
 pause
 EOF
 fi
@@ -187,7 +209,8 @@ if [[ "$LOADER" == "hybrid" ]]; then
    - \`voxelhaven-fabric-probe-1.21.1-1.0.0.jar\`（纯 Fabric 探针模组，可按需保留或移除）
 3. 你可以直接将任意 **NeoForge 1.21.1 \`.jar\`** 和 **Fabric 1.21.1 \`.jar\`** 模组同时放入 \`mods/\`。
 4. 使用 **Java 21** 运行 \`./start.sh\`（Linux/macOS，可用 \`SERVER_MEMORY=4G JAVA_BIN=/path/to/java21\` 覆盖）或 \`start.bat\`（Windows）。
-5. 内置桥接接口默认监听 \`http://127.0.0.1:25580\`，请在 Web 管理后台填写与 \`config/voxelhaven.json\` 相同的 \`bridgeToken\` 连接（生产部署请务必修改默认 Token）。
+5. 已内置 **G1GC 低停顿调优参数**（\`user_jvm_args.txt\`，堆大小由 \`SERVER_MEMORY\` 同时设置 \`-Xms/-Xmx\`），并默认使用 \`view-distance=8\` / \`simulation-distance=6\` 降低区块与实体广播开销；可按机器配置直接调整 \`server.properties\`。
+6. 内置桥接接口默认监听 \`http://127.0.0.1:25580\`，请在 Web 管理后台填写与 \`config/voxelhaven.json\` 相同的 \`bridgeToken\` 连接（生产部署请务必修改默认 Token）。
 EOF
 elif [[ "$LOADER" == "neoforge" ]]; then
   cat > "$OUT/README-DEPLOY.md" <<EOF
@@ -198,6 +221,7 @@ elif [[ "$LOADER" == "neoforge" ]]; then
 1. 创建 \`eula.txt\` 并写入 \`eula=true\`。
 2. 首次启动前可在 \`config/voxelhaven.json\` 中修改 \`bridgeToken\`、\`startingCoins\` 与各模块开关。
 3. 使用 **Java 21** 运行 \`./start.sh\`（Linux/macOS）或 \`start.bat\`（Windows）。
+4. 已内置 **G1GC 低停顿调优参数**（\`user_jvm_args.txt\`），堆大小可通过 \`SERVER_MEMORY\`（默认 4G）调整；\`server.properties\` 默认 \`view-distance=8\` / \`simulation-distance=6\`。
 EOF
 else
   cat > "$OUT/README-DEPLOY.md" <<EOF
@@ -206,7 +230,8 @@ else
 1. 将官方 \`fabric\` 1.21.1 服务端核心命名为 \`server.jar\` 放入本目录。
 2. 请同时将 \`fabric-api\` 放入 \`mods/\` 目录。
 3. 首次启动前可在 \`config/voxelhaven.json\` 中修改 \`bridgeToken\`、\`startingCoins\` 与各模块开关。
-4. 运行 \`./start.sh\`（Linux/macOS）或 \`start.bat\`（Windows）启动服务端。
+4. 已内置 **G1GC 低停顿调优参数**（\`user_jvm_args.txt\`），堆大小可通过 \`SERVER_MEMORY\`（默认 4G）调整。
+5. 运行 \`./start.sh\`（Linux/macOS）或 \`start.bat\`（Windows）启动服务端。
 EOF
 fi
 

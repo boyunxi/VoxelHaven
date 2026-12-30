@@ -148,8 +148,7 @@ public class WorkshopConfigScreen extends Screen {
                         Component.literal(label),
                         btn -> {
                             boolean next = !cfg.isModuleEnabled(mod.id(), mod.defaultEnabled());
-                            cfg.setModuleEnabled(mod.id(), next);
-                            cfg.save();
+                            ModuleManager.setModuleEnabled(mod.id(), next);
                             this.init();
                         }
                 ).bounds(panelX + 20, rowY, 320, 19).build());

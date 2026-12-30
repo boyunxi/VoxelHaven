@@ -7,7 +7,9 @@ import { inspectModJar, type DetectedModLoader, type JarInspectionResult } from 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const SERVER_ROOT = path.resolve(__dirname, '..');
 export const PROJECT_ROOT = path.resolve(SERVER_ROOT, '..', '..');
-export const DATA_DIR = path.join(SERVER_ROOT, 'data');
+export const DATA_DIR = process.env.VOXELHAVEN_DATA_DIR
+  ? path.resolve(process.env.VOXELHAVEN_DATA_DIR)
+  : path.join(SERVER_ROOT, 'data');
 export const KEYS_DIR = path.join(DATA_DIR, 'keys');
 export const TEXTURES_DIR = path.join(DATA_DIR, 'uploads', 'textures');
 export const MODS_UPLOAD_DIR = path.join(DATA_DIR, 'uploads', 'mods');
@@ -238,15 +240,74 @@ export function hashPassword(password: string, salt?: string): { hash: string; s
   return { hash, salt: realSalt };
 }
 
-export function verifyPassword(password: string, hash: string, salt: string): boolean {
-  const computed = crypto.scryptSync(password, salt, 32).toString('hex');
-  return crypto.timingSafeEqual(Buffer.from(computed, 'hex'), Buffer.from(hash, 'hex'));
+function deriveScryptAsync(password: string, salt: string, keylen: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, keylen, (err, derivedKey) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(derivedKey);
+      }
+    });
+  });
 }
 
+/** Async scrypt variant: password hashing no longer blocks the event loop under login bursts. */
+export async function hashPasswordAsync(password: string, salt?: string): Promise<{ hash: string; salt: string }> {
+  const realSalt = salt ?? crypto.randomBytes(16).toString('hex');
+  const derived = await deriveScryptAsync(password, realSalt, 32);
+  return { hash: derived.toString('hex'), salt: realSalt };
+}
+
+export function verifyPassword(password: string, hash: string, salt: string): boolean {
+  const computed = crypto.scryptSync(password, salt, 32);
+  const expected = Buffer.from(hash, 'hex');
+  if (computed.length !== expected.length) return false;
+  return crypto.timingSafeEqual(computed, expected);
+}
+
+export async function verifyPasswordAsync(password: string, hash: string, salt: string): Promise<boolean> {
+  const computed = await deriveScryptAsync(password, salt, 32);
+  const expected = Buffer.from(hash, 'hex');
+  if (computed.length !== expected.length) return false;
+  return crypto.timingSafeEqual(computed, expected);
+}
+
+function fileIdentity(stat: fs.BigIntStats): string {
+  // inode/device/ctime catch replacements that preserve size + mtime (cp -p, backup restore, atomic deploy).
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+const fileShaCache = new Map<string, { signature: string; size: number; sha256: string }>();
+
 export function computeSha256(filePath: string): { sha256: string; size: number } {
-  const buf = fs.readFileSync(filePath);
-  const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-  return { sha256, size: buf.byteLength };
+  const stat = fs.statSync(filePath, { bigint: true });
+  const signature = fileIdentity(stat);
+  const size = Number(stat.size);
+  const cached = fileShaCache.get(filePath);
+  if (cached && cached.signature === signature) {
+    return { sha256: cached.sha256, size: cached.size };
+  }
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(256 * 1024);
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(buf.subarray(0, bytesRead));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  const sha256 = hash.digest('hex');
+  fileShaCache.set(filePath, { signature, size, sha256 });
+  return { sha256, size };
+}
+
+/** Drops cached hashes/inspection results for a path after an explicit overwrite. */
+export function invalidateFileCaches(filePath: string): void {
+  fileShaCache.delete(filePath);
+  uploadedJarCache.delete(filePath);
 }
 
 export function ensureDirs(): void {
@@ -256,7 +317,10 @@ export function ensureDirs(): void {
   fs.mkdirSync(EXTRAS_UPLOAD_DIR, { recursive: true });
 }
 
+let cachedRsaKeys: { publicKey: string; privateKey: string } | null = null;
+
 export function ensureRsaKeys(): { publicKey: string; privateKey: string } {
+  if (cachedRsaKeys) return cachedRsaKeys;
   ensureDirs();
   const pubPath = path.join(KEYS_DIR, 'public.pem');
   const privPath = path.join(KEYS_DIR, 'private.pem');
@@ -269,10 +333,11 @@ export function ensureRsaKeys(): { publicKey: string; privateKey: string } {
     fs.writeFileSync(pubPath, publicKey, 'utf8');
     fs.writeFileSync(privPath, privateKey, 'utf8');
   }
-  return {
+  cachedRsaKeys = {
     publicKey: fs.readFileSync(pubPath, 'utf8'),
     privateKey: fs.readFileSync(privPath, 'utf8'),
   };
+  return cachedRsaKeys;
 }
 
 function listModJars(dir: string): string[] {
@@ -291,23 +356,24 @@ function listModJars(dir: string): string[] {
 
 const uploadedJarCache = new Map<
   string,
-  { size: number; mtimeMs: number; sha256: string; info: JarInspectionResult }
+  { signature: string; size: number; sha256: string; info: JarInspectionResult }
 >();
 
 function uploadedModIdFromFileName(fileName: string): string {
   return `uploaded-${crypto.createHash('sha256').update(fileName).digest('hex').slice(0, 12)}`;
 }
 
-function inspectCachedUploadedJar(fullPath: string, fileName: string) {
-  const stat = fs.statSync(fullPath);
+export function inspectCachedUploadedJar(fullPath: string, fileName: string) {
+  const stat = fs.statSync(fullPath, { bigint: true });
+  const signature = fileIdentity(stat);
   const cached = uploadedJarCache.get(fullPath);
-  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+  if (cached && cached.signature === signature) {
     return cached;
   }
   const buf = fs.readFileSync(fullPath);
   const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
   const info = inspectModJar(buf, fileName);
-  const entry = { size: stat.size, mtimeMs: stat.mtimeMs, sha256, info };
+  const entry = { signature, size: Number(stat.size), sha256, info };
   uploadedJarCache.set(fullPath, entry);
   return entry;
 }
@@ -578,6 +644,17 @@ function createInitialStore(): StoreState {
 
 let cachedStore: StoreState | null = null;
 
+interface StoreLookupIndex {
+  byId: Map<string, AccountRecord>;
+  byUuidNoDash: Map<string, AccountRecord>;
+  byUsername: Map<string, AccountRecord>;
+  byLowerIdentity: Map<string, AccountRecord>;
+  tokensByValue: Map<string, { token: TokenRecord; account: AccountRecord }>;
+}
+
+let lookupIndex: StoreLookupIndex | null = null;
+let lookupIndexSrc: StoreState | null = null;
+
 export function getStore(): StoreState {
   if (cachedStore) return cachedStore;
   ensureDirs();
@@ -631,10 +708,183 @@ export function getStore(): StoreState {
   return cachedStore;
 }
 
+let storeSaveHandle: NodeJS.Immediate | null = null;
+let storeRetryTimer: NodeJS.Timeout | null = null;
+let storeDirty = false;
+let storeRetryAttempt = 0;
+let storeLastError: string | null = null;
+let storeLastSuccessAt: string | null = null;
+const STORE_RETRY_BASE_MS = 250;
+const STORE_RETRY_MAX_MS = 5000;
+
+export interface StorePersistenceStatus {
+  dirty: boolean;
+  persisted: boolean;
+  pendingWrite: boolean;
+  retryAttempt: number;
+  retryScheduled: boolean;
+  lastError: string | null;
+  lastSuccessAt: string | null;
+}
+
+export function getStorePersistenceStatus(): StorePersistenceStatus {
+  return {
+    dirty: storeDirty,
+    persisted: !storeDirty,
+    pendingWrite: storeDirty && (storeSaveHandle !== null || storeRetryTimer !== null),
+    retryAttempt: storeRetryAttempt,
+    retryScheduled: storeRetryTimer !== null,
+    lastError: storeLastError,
+    lastSuccessAt: storeLastSuccessAt,
+  };
+}
+
+/**
+ * Coalesces bursts of mutations into a single compact JSON write per event-loop turn and
+ * swaps the file atomically. Failed writes stay dirty and retry with exponential backoff while
+ * the failure is surfaced via getStorePersistenceStatus()/logs.
+ */
 export function saveStore(store: StoreState): void {
-  ensureDirs();
-  const tmpFile = `${STORE_FILE}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), 'utf8');
-  fs.renameSync(tmpFile, STORE_FILE);
   cachedStore = store;
+  lookupIndex = null;
+  lookupIndexSrc = null;
+  storeDirty = true;
+  if (storeSaveHandle === null && storeRetryTimer === null) {
+    storeSaveHandle = setImmediate(() => {
+      storeSaveHandle = null;
+      writeStoreFile();
+    });
+  }
+}
+
+function scheduleStoreRetry(): void {
+  if (storeRetryTimer !== null) return;
+  storeRetryAttempt += 1;
+  const delayMs = Math.min(STORE_RETRY_MAX_MS, STORE_RETRY_BASE_MS * 2 ** Math.min(storeRetryAttempt - 1, 20));
+  storeRetryTimer = setTimeout(() => {
+    storeRetryTimer = null;
+    if (storeDirty) {
+      writeStoreFile();
+    }
+  }, delayMs);
+  storeRetryTimer.unref?.();
+}
+
+function writeStoreFile(): void {
+  if (!cachedStore || !storeDirty) return;
+  const tmpFile = `${STORE_FILE}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    ensureDirs();
+    fs.writeFileSync(tmpFile, JSON.stringify(cachedStore), 'utf8');
+    fs.renameSync(tmpFile, STORE_FILE);
+    storeDirty = false;
+    storeRetryAttempt = 0;
+    storeLastError = null;
+    storeLastSuccessAt = new Date().toISOString();
+  } catch (err) {
+    storeDirty = true;
+    storeLastError = err instanceof Error ? err.message : String(err);
+    console.error(`[VoxelHaven Store] Failed to persist store.json (retry #${storeRetryAttempt + 1}):`, storeLastError);
+    try {
+      fs.unlinkSync(tmpFile);
+    } catch {
+      /* ignore cleanup errors */
+    }
+    scheduleStoreRetry();
+  }
+}
+
+/** Flush any pending coalesced write synchronously (graceful shutdown). */
+export function flushStoreSync(): void {
+  if (storeSaveHandle !== null) {
+    clearImmediate(storeSaveHandle);
+    storeSaveHandle = null;
+  }
+  if (storeRetryTimer !== null) {
+    clearTimeout(storeRetryTimer);
+    storeRetryTimer = null;
+  }
+  if (storeDirty && cachedStore) {
+    writeStoreFile();
+  }
+}
+
+function getLookupIndex(): StoreLookupIndex {
+  const store = getStore();
+  if (lookupIndex && lookupIndexSrc === store) {
+    return lookupIndex;
+  }
+  const byId = new Map<string, AccountRecord>();
+  const byUuidNoDash = new Map<string, AccountRecord>();
+  const byUsername = new Map<string, AccountRecord>();
+  const byLowerIdentity = new Map<string, AccountRecord>();
+  for (const acc of store.accounts) {
+    if (!byId.has(acc.id)) byId.set(acc.id, acc);
+    const uuidKey = acc.uuidNoDash.toLowerCase();
+    if (!byUuidNoDash.has(uuidKey)) byUuidNoDash.set(uuidKey, acc);
+    const usernameKey = acc.username.toLowerCase();
+    if (!byUsername.has(usernameKey)) byUsername.set(usernameKey, acc);
+    if (!byLowerIdentity.has(usernameKey)) byLowerIdentity.set(usernameKey, acc);
+    if (acc.displayName) {
+      const displayKey = acc.displayName.toLowerCase();
+      if (!byLowerIdentity.has(displayKey)) byLowerIdentity.set(displayKey, acc);
+    }
+  }
+  const tokensByValue = new Map<string, { token: TokenRecord; account: AccountRecord }>();
+  for (const token of store.tokens) {
+    const existing = tokensByValue.get(token.accessToken);
+    // Preserve Array.find semantics: prefer the first valid token for a value.
+    if (existing && (existing.token.valid || !token.valid)) continue;
+    const account = byId.get(token.accountId);
+    if (account) tokensByValue.set(token.accessToken, { token, account });
+  }
+  lookupIndex = { byId, byUuidNoDash, byUsername, byLowerIdentity, tokensByValue };
+  lookupIndexSrc = store;
+  return lookupIndex;
+}
+
+export function findAccountById(id: string): AccountRecord | undefined {
+  return id ? getLookupIndex().byId.get(id) : undefined;
+}
+
+export function findAccountByUsername(username: string): AccountRecord | undefined {
+  const needle = String(username || '').trim().toLowerCase();
+  if (!needle) return undefined;
+  return getLookupIndex().byUsername.get(needle);
+}
+
+export function findAccountByUuidNoDash(rawUuid: string): AccountRecord | undefined {
+  if (!rawUuid) return undefined;
+  return getLookupIndex().byUuidNoDash.get(rawUuid.replaceAll('-', '').toLowerCase());
+}
+
+/** O(1) lookup by username or Chinese displayName (case-insensitive). */
+export function findAccountByIdentity(identifier: string): AccountRecord | undefined {
+  const needle = String(identifier || '').trim().toLowerCase();
+  if (!needle) return undefined;
+  return getLookupIndex().byLowerIdentity.get(needle);
+}
+
+/** Returns the valid token + owning account for a Bearer/Yggdrasil accessToken. */
+export function findAccountByAuthToken(token: string): { token: TokenRecord; account: AccountRecord } | undefined {
+  if (!token) return undefined;
+  const entry = getLookupIndex().tokensByValue.get(token);
+  if (!entry || !entry.token.valid) return undefined;
+  return entry;
+}
+
+export function findTokenByAccessToken(accessToken: string, clientToken?: string): TokenRecord | undefined {
+  if (!accessToken) return undefined;
+  const entry = getLookupIndex().tokensByValue.get(accessToken);
+  if (!entry) return undefined;
+  if (clientToken && entry.token.clientToken !== clientToken) return undefined;
+  return entry.token;
+}
+
+export function isAccessTokenValid(accessToken: string, clientToken?: string): boolean {
+  if (!accessToken) return false;
+  const entry = getLookupIndex().tokensByValue.get(accessToken);
+  if (!entry || !entry.token.valid) return false;
+  if (clientToken && entry.token.clientToken !== clientToken) return false;
+  return true;
 }

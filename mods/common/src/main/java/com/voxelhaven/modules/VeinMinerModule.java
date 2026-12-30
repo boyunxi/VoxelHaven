@@ -19,7 +19,8 @@ import java.util.Queue;
 import java.util.Set;
 
 public class VeinMinerModule implements IVoxelModule {
-    private static final ThreadLocal<Boolean> MINING = ThreadLocal.withInitial(() -> false);
+    /** Re-entrancy guard; block break events are dispatched on the server main thread only. */
+    private boolean mining = false;
 
     @Override
     public String id() {
@@ -38,7 +39,7 @@ public class VeinMinerModule implements IVoxelModule {
 
     @Override
     public boolean onBlockBreak(ServerLevel level, ServerPlayer player, BlockPos origin, BlockState originState) {
-        if (MINING.get()) {
+        if (mining) {
             return true;
         }
         VoxelHavenConfig cfg = VoxelHavenConfig.get();
@@ -59,7 +60,7 @@ public class VeinMinerModule implements IVoxelModule {
             maxBlocks += 16;
         }
 
-        MINING.set(true);
+        mining = true;
         try {
             Queue<BlockPos> queue = new ArrayDeque<>();
             Set<BlockPos> visited = new HashSet<>();
@@ -88,7 +89,7 @@ public class VeinMinerModule implements IVoxelModule {
                 );
             }
         } finally {
-            MINING.set(false);
+            mining = false;
         }
         return true;
     }

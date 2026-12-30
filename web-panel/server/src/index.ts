@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
@@ -14,16 +16,21 @@ import {
   ensureDirs,
   ensureRsaKeys,
   EXTRAS_UPLOAD_DIR,
+  findAccountByAuthToken,
+  findAccountByUuidNoDash,
   findIdentityConflict,
+  flushStoreSync,
   getStore,
-  hashPassword,
+  getStorePersistenceStatus,
+  hashPasswordAsync,
+  invalidateFileCaches,
   MODS_UPLOAD_DIR,
   saveStore,
   scanHybridMods,
   scanLoaderMods,
   TEXTURES_DIR,
   validateChineseDisplayName,
-  verifyPassword,
+  verifyPasswordAsync,
   type AccountRecord,
   type ClientExtraFile,
   type LoaderType,
@@ -68,7 +75,8 @@ app.use('/textures', (_req: Request, res: Response, next: NextFunction) => {
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   next();
 });
-app.use('/textures', express.static(TEXTURES_DIR));
+// Textures are content-addressed (sha256 filenames), so they can be cached aggressively.
+app.use('/textures', express.static(TEXTURES_DIR, { maxAge: '30d', immutable: true }));
 
 // Yggdrasil external auth & skin protocol
 app.use('/api/yggdrasil', yggdrasilRouter);
@@ -162,12 +170,9 @@ function extractBearerToken(req: Pick<http.IncomingMessage, 'headers'>): string 
 }
 
 function findAdminAccountByToken(token: string) {
-  if (!token) return null;
-  const store = getStore();
-  const tok = store.tokens.find((t) => t.valid && t.accessToken === token);
-  if (!tok) return null;
-  const acc = store.accounts.find((a) => a.id === tok.accountId && a.role === 'admin');
-  return acc ?? null;
+  const auth = findAccountByAuthToken(token);
+  if (!auth || auth.account.role !== 'admin') return null;
+  return auth.account;
 }
 
 function isAdminToken(token: string): boolean {
@@ -175,11 +180,8 @@ function isAdminToken(token: string): boolean {
 }
 
 function findPlayerAccountByToken(token: string): AccountRecord | null {
-  if (!token) return null;
-  const store = getStore();
-  const tok = store.tokens.find((t) => t.valid && t.accessToken === token);
-  if (!tok) return null;
-  return store.accounts.find((a) => a.id === tok.accountId) ?? null;
+  const auth = findAccountByAuthToken(token);
+  return auth ? auth.account : null;
 }
 
 function requireAdmin(req: Request, res: Response, next: NextFunction): void {
@@ -301,7 +303,7 @@ async function pushAccountSyncToServer(acc: AccountRecord): Promise<boolean> {
 }
 
 // --- Admin Auth APIs ---
-app.post('/api/admin/login', (req: Request, res: Response) => {
+app.post('/api/admin/login', async (req: Request, res: Response) => {
   const { username, password } = req.body ?? {};
   if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password) {
     res.status(400).json({ error: '请输入管理员用户名与密码' });
@@ -311,7 +313,7 @@ app.post('/api/admin/login', (req: Request, res: Response) => {
   const acc = store.accounts.find(
     (a) => a.role === 'admin' && a.username.toLowerCase() === username.trim().toLowerCase(),
   );
-  if (!acc || !verifyPassword(password, acc.passwordHash, acc.passwordSalt)) {
+  if (!acc || !(await verifyPasswordAsync(password, acc.passwordHash, acc.passwordSalt))) {
     res.status(401).json({ error: '管理员账号或密码错误' });
     return;
   }
@@ -356,26 +358,42 @@ const demoWaystones = [
   { name: '星晶矿脉前哨', ownerUuid: '9b2f5a10-7c4e-4b3a-8e21-102030405060', dimension: 'minecraft:overworld', x: 248, y: 42, z: -312 },
 ];
 
-async function bridgeFetch(endpoint: string, init?: RequestInit): Promise<{ ok: boolean; data?: any }> {
+async function bridgeFetch(
+  endpoint: string,
+  init?: RequestInit,
+  timeoutMs = 1200,
+): Promise<{ ok: boolean; data?: any }> {
   const store = getStore();
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 1200);
     const res = await fetch(`${store.bridgeUrl}${endpoint}`, {
       ...init,
-      signal: controller.signal,
+      signal: AbortSignal.timeout(timeoutMs),
       headers: {
         Authorization: `Bearer ${store.bridgeToken}`,
         'Content-Type': 'application/json',
         ...(init?.headers || {}),
       },
     });
-    clearTimeout(timer);
     if (!res.ok) return { ok: false };
     return { ok: true, data: await res.json() };
   } catch {
     return { ok: false };
   }
+}
+
+// Short-TTL cache for the MC bridge mod listing: manifest + mod-download endpoints fan out to
+// it, while the underlying jar scan is relatively expensive on the game server side.
+let serverModsCache: { at: number; live: { ok: boolean; data?: any } } | null = null;
+const SERVER_MODS_CACHE_TTL_MS = 2000;
+
+async function bridgeFetchServerMods(): Promise<{ ok: boolean; data?: any }> {
+  const now = Date.now();
+  if (serverModsCache && now - serverModsCache.at < SERVER_MODS_CACHE_TTL_MS) {
+    return serverModsCache.live;
+  }
+  const live = await bridgeFetch('/api/server-mods');
+  serverModsCache = { at: Date.now(), live };
+  return live;
 }
 
 function getDemoStatus() {
@@ -542,11 +560,17 @@ app.get('/api/bridge/config', (_req: Request, res: Response) => {
   });
 });
 
+// Exposes store.json persistence health (503 when writes are failing and retrying).
+app.get('/api/health', (_req: Request, res: Response) => {
+  const persistence = getStorePersistenceStatus();
+  res.status(persistence.persisted ? 200 : 503).json({ ok: persistence.persisted, store: persistence });
+});
+
 app.get('/api/bridge/personalization', async (_req: Request, res: Response) => {
   const store = getStore();
   await syncPendingPersonalizationIfNeeded();
   const live = await bridgeFetch('/api/personalization');
-  const serverMods = await bridgeFetch('/api/server-mods');
+  const serverMods = await bridgeFetchServerMods();
   res.json({
     demoMode: !live.ok,
     pendingSync: Boolean(store.personalizationPendingSync),
@@ -633,12 +657,27 @@ app.get('/api/accounts', (_req: Request, res: Response) => {
   });
 });
 
-app.post('/api/accounts/register', (req: Request, res: Response) => {
+app.post('/api/accounts/register', async (req: Request, res: Response) => {
   const { username, displayName, password, title } = req.body ?? {};
   if (!password || String(password).length < 6) {
     res.status(400).json({ error: '密码长度至少 6 位' });
     return;
   }
+
+  // Format validation has no shared-state dependency and can fail fast before the async hash.
+  let candidateDisplayName: string | undefined;
+  if (typeof displayName === 'string' && displayName.trim()) {
+    const check = validateChineseDisplayName(displayName);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    candidateDisplayName = check.value;
+  }
+
+  // scrypt yields to the event loop, so hash first and keep every uniqueness check + insertion
+  // in the synchronous critical section afterwards (no await between check and push).
+  const pw = await hashPasswordAsync(String(password));
 
   const store = getStore();
   // Cross-field uniqueness: prevent username/displayName collisions in BOTH directions.
@@ -648,19 +687,13 @@ app.post('/api/accounts/register', (req: Request, res: Response) => {
     if (a.displayName) takenIdentities.add(a.displayName.toLowerCase());
   }
 
-  let finalDisplayName: string | undefined;
-  if (typeof displayName === 'string' && displayName.trim()) {
-    const check = validateChineseDisplayName(displayName);
-    if (!check.ok) {
-      res.status(400).json({ error: check.error });
-      return;
-    }
-    if (findIdentityConflict(store, check.value)) {
+  let finalDisplayName = candidateDisplayName;
+  if (finalDisplayName) {
+    if (findIdentityConflict(store, finalDisplayName)) {
       res.status(409).json({ error: '该中文昵称已被现有账号的用户名或昵称占用，请换一个' });
       return;
     }
-    finalDisplayName = check.value;
-    takenIdentities.add(check.value.toLowerCase());
+    takenIdentities.add(finalDisplayName.toLowerCase());
   }
 
   const preferredRaw = typeof username === 'string' ? username.trim() : '';
@@ -684,7 +717,6 @@ app.post('/api/accounts/register', (req: Request, res: Response) => {
     finalDisplayName = finalName;
   }
 
-  const pw = hashPassword(String(password));
   const uuid = crypto.randomUUID();
   const uuidNoDash = uuid.replaceAll('-', '');
   const acc: AccountRecord = {
@@ -1015,7 +1047,7 @@ app.get('/api/internal/personalization', requireBridgeToken, (_req: Request, res
 app.get('/api/internal/account/:uuid', requireBridgeToken, (req: Request, res: Response) => {
   const store = getStore();
   const raw = String(req.params.uuid).replaceAll('-', '').toLowerCase();
-  const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === raw);
+  const acc = findAccountByUuidNoDash(raw);
   if (!acc) {
     res.status(404).json({ error: 'Account not found' });
     return;
@@ -1030,7 +1062,7 @@ app.get('/api/internal/account/:uuid', requireBridgeToken, (req: Request, res: R
 app.post('/api/internal/account/:uuid/apply-op', requireBridgeToken, (req: Request, res: Response) => {
   const store = getStore();
   const raw = String(req.params.uuid).replaceAll('-', '').toLowerCase();
-  const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === raw);
+  const acc = findAccountByUuidNoDash(raw);
   if (!acc) {
     res.status(404).json({ error: 'Account not found' });
     return;
@@ -1199,7 +1231,7 @@ app.post('/api/internal/account/:uuid/apply-op', requireBridgeToken, (req: Reque
 app.post('/api/internal/account/:uuid/sync', requireBridgeToken, (req: Request, res: Response) => {
   const store = getStore();
   const raw = String(req.params.uuid).replaceAll('-', '').toLowerCase();
-  const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === raw);
+  const acc = findAccountByUuidNoDash(raw);
   if (!acc) {
     res.status(404).json({ error: 'Account not found' });
     return;
@@ -1270,7 +1302,7 @@ app.post('/api/internal/account/:uuid/sync', requireBridgeToken, (req: Request, 
 app.patch('/api/accounts/:uuid', requireAdmin, (req: Request, res: Response) => {
   const store = getStore();
   const target = String(req.params.uuid).replaceAll('-', '').toLowerCase();
-  const acc = store.accounts.find((a) => a.uuidNoDash.toLowerCase() === target);
+  const acc = findAccountByUuidNoDash(target);
   if (!acc) {
     res.status(404).json({ error: '未找到该账号' });
     return;
@@ -1376,7 +1408,7 @@ async function fetchPublishedLiveServerMods(store: ReturnType<typeof getStore>):
   mods: LiveServerModRaw[];
 }> {
   const excluded = new Set(store.personalization?.excludedClientMods || []);
-  const live = await bridgeFetch('/api/server-mods');
+  const live = await bridgeFetchServerMods();
   if (!live.ok || !Array.isArray(live.data?.mods)) {
     return { online: false, mods: [] };
   }
@@ -1646,25 +1678,40 @@ app.get('/api/distribution/server-mods/:filename', async (req: Request, res: Res
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30_000);
-    const upstream = await fetch(
-      `${store.bridgeUrl}/api/server-mods/download/${encodeURIComponent(fileName)}`,
-      {
-        signal: controller.signal,
-        headers: { Authorization: `Bearer ${store.bridgeToken}` },
-      },
-    );
-    clearTimeout(timer);
+    let upstream: globalThis.Response;
+    try {
+      upstream = await fetch(
+        `${store.bridgeUrl}/api/server-mods/download/${encodeURIComponent(fileName)}`,
+        {
+          signal: controller.signal,
+          headers: { Authorization: `Bearer ${store.bridgeToken}` },
+        },
+      );
+    } finally {
+      clearTimeout(timer);
+    }
     if (!upstream.ok) {
       res.status(upstream.status === 404 ? 404 : 502).json({ error: '服务端未提供该模组文件' });
       return;
     }
-    const buf = Buffer.from(await upstream.arrayBuffer());
     res.setHeader('Content-Type', 'application/java-archive');
     res.setHeader('Content-Disposition', `attachment; filename="${fileName.replace(/"/g, '')}"`);
-    res.setHeader('Content-Length', String(buf.byteLength));
-    res.send(buf);
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength) {
+      res.setHeader('Content-Length', contentLength);
+    }
+    if (!upstream.body) {
+      res.end();
+      return;
+    }
+    // Stream the JAR through instead of buffering entire mods in memory per client.
+    await pipeline(Readable.fromWeb(upstream.body as any), res);
   } catch {
-    res.status(502).json({ error: '无法从 MC 服务端拉取模组（桥接离线）' });
+    if (!res.headersSent) {
+      res.status(502).json({ error: '无法从 MC 服务端拉取模组（桥接离线）' });
+    } else {
+      res.destroy();
+    }
   }
 });
 
@@ -1719,7 +1766,9 @@ app.post('/api/distribution/mods/upload', requireAdmin, modUpload.single('file')
   }
 
   fs.mkdirSync(MODS_UPLOAD_DIR, { recursive: true });
-  fs.writeFileSync(path.join(MODS_UPLOAD_DIR, safeName), req.file.buffer);
+  const uploadedJarPath = path.join(MODS_UPLOAD_DIR, safeName);
+  fs.writeFileSync(uploadedJarPath, req.file.buffer);
+  invalidateFileCaches(uploadedJarPath);
 
   const now = new Date().toISOString();
   store.manifests.hybrid.mods = scanHybridMods(store.manifests.hybrid.mods);
@@ -1860,18 +1909,42 @@ wss.on('connection', async (ws, req) => {
 });
 
 // Periodic telemetry tick broadcast & pending personalization sync retry
+let telemetryTickRunning = false;
 setInterval(async () => {
-  await syncPendingPersonalizationIfNeeded();
-  if (wss.clients.size === 0) return;
-  const live = await bridgeFetch('/api/status');
-  const status = live.ok ? { ...live.data, demoMode: false } : getDemoStatus();
-  const raw = JSON.stringify({ type: 'status', payload: status });
-  for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(raw);
+  if (telemetryTickRunning) return;
+  telemetryTickRunning = true;
+  try {
+    await syncPendingPersonalizationIfNeeded();
+    if (wss.clients.size === 0) return;
+    const live = await bridgeFetch('/api/status');
+    const status = live.ok ? { ...live.data, demoMode: false } : getDemoStatus();
+    const raw = JSON.stringify({ type: 'status', payload: status });
+    for (const client of wss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(raw);
+      }
     }
+  } finally {
+    telemetryTickRunning = false;
   }
 }, 2500);
+
+function shutdownFlush(): void {
+  try {
+    flushStoreSync();
+  } catch (err) {
+    console.error('[VoxelHaven Store] flush on shutdown failed:', err);
+  }
+}
+process.on('exit', shutdownFlush);
+process.once('SIGINT', () => {
+  shutdownFlush();
+  process.exit(0);
+});
+process.once('SIGTERM', () => {
+  shutdownFlush();
+  process.exit(0);
+});
 
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`[VoxelHaven Web Panel] listening on http://127.0.0.1:${PORT}`);

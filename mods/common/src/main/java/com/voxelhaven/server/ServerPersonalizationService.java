@@ -53,11 +53,10 @@ public final class ServerPersonalizationService {
         if (store == null || player == null) {
             return original;
         }
-        Optional<RealmDataStore.PlayerRecord> opt = store.findPlayerByUuid(player.getUUID());
-        if (opt.isEmpty()) {
+        RealmDataStore.PlayerRecord rec = store.getPlayerByUuid(player.getUUID());
+        if (rec == null) {
             return original;
         }
-        RealmDataStore.PlayerRecord rec = opt.get();
         String nick = (rec.displayName != null && !rec.displayName.isBlank())
                 ? rec.displayName
                 : player.getGameProfile().getName();
@@ -69,11 +68,10 @@ public final class ServerPersonalizationService {
         if (store == null || player == null) {
             return original;
         }
-        Optional<RealmDataStore.PlayerRecord> opt = store.findPlayerByUuid(player.getUUID());
-        if (opt.isEmpty()) {
+        RealmDataStore.PlayerRecord rec = store.getPlayerByUuid(player.getUUID());
+        if (rec == null) {
             return original;
         }
-        RealmDataStore.PlayerRecord rec = opt.get();
         String color = (rec.titleColor != null && !rec.titleColor.isBlank()) ? rec.titleColor : "b";
         String title = (rec.title != null && !rec.title.isBlank()) ? rec.title : "旅人";
         String nick = (rec.displayName != null && !rec.displayName.isBlank())
@@ -182,9 +180,9 @@ public final class ServerPersonalizationService {
             if (store != null) {
                 for (ServerPlayer player : server.getPlayerList().getPlayers()) {
                     if (player.isSpectator()) continue;
-                    Optional<RealmDataStore.PlayerRecord> opt = store.findPlayerByUuid(player.getUUID());
-                    if (opt.isEmpty()) continue;
-                    String trailId = opt.get().equippedTrailId;
+                    RealmDataStore.PlayerRecord rec = store.getPlayerByUuid(player.getUUID());
+                    if (rec == null) continue;
+                    String trailId = rec.equippedTrailId;
                     if (trailId == null || trailId.isBlank()) continue;
                     ParticleOptions particle = ServerCosmeticsCatalog.particleForTrail(trailId);
                     if (particle != null && player.level() instanceof ServerLevel sl) {
@@ -208,7 +206,10 @@ public final class ServerPersonalizationService {
             RealmDataStore store = VoxelHavenCommon.getDataStore();
             if (store != null) {
                 for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-                    RealmDataStore.PlayerRecord rec = store.getOrCreatePlayer(player);
+                    RealmDataStore.PlayerRecord rec = store.getPlayerByUuid(player.getUUID());
+                    if (rec == null) {
+                        rec = store.getOrCreatePlayer(player);
+                    }
                     sendTabListPacket(server, player, rec);
                 }
             }

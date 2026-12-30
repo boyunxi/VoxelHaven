@@ -27,6 +27,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class PanelSyncClient {
@@ -34,6 +36,13 @@ public final class PanelSyncClient {
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(2))
             .build();
+    // Dedicated daemon thread for the single-flight outbox drain: never blocks the ForkJoin
+    // common pool used by HttpClient's async callbacks.
+    private static final ExecutorService OUTBOX_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "VoxelHaven-PanelSync-Outbox");
+        t.setDaemon(true);
+        return t;
+    });
     private static final AtomicBoolean FLUSHING = new AtomicBoolean(false);
     private static final AtomicBoolean PULLING_PERSONALIZATION = new AtomicBoolean(false);
     private static volatile boolean personalizationSynced = false;
@@ -263,7 +272,7 @@ public final class PanelSyncClient {
         if (!FLUSHING.compareAndSet(false, true)) {
             return;
         }
-        CompletableFuture.runAsync(() -> {
+        OUTBOX_EXECUTOR.execute(() -> {
             try {
                 while (true) {
                     RealmDataStore ds = VoxelHavenCommon.getDataStore();

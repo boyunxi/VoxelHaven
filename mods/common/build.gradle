@@ -5,6 +5,8 @@ plugins {
 
 neoForge {
     neoFormVersion = neo_form_version
+    // Make Minecraft classes available to the plain-JVM self-test source set.
+    addModdingDependenciesTo(sourceSets.test)
 }
 
 dependencies {
@@ -27,4 +29,36 @@ configurations {
 artifacts {
     commonJava sourceSets.main.java.sourceDirectories.singleFile
     commonResources sourceSets.main.resources.sourceDirectories.singleFile
+}
+
+sourceSets {
+    test {
+        java.srcDir 'src/test/java'
+    }
+}
+
+tasks.named('test') {
+    // No JUnit dependency in this offline multi-loader build; self-test task below runs instead.
+    enabled = false
+}
+
+tasks.register('snapshotWriterSelfTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs deterministic coalescing snapshot writer regression tests'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.voxelhaven.server.CoalescingSnapshotWriterSelfTest'
+}
+
+tasks.register('moduleManagerSelfTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs ModuleManager active-snapshot refresh regression tests'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.voxelhaven.modules.ModuleManagerSelfTest'
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('snapshotWriterSelfTest')
+    dependsOn tasks.named('moduleManagerSelfTest')
 }
