@@ -47,6 +47,7 @@ export interface BootstrapProgress {
 }
 
 export interface GameLogEvent {
+  id: number;
   timestamp: string;
   stream: 'stdout' | 'stderr' | 'system' | string;
   level: 'INFO' | 'WARN' | 'ERROR' | 'SYSTEM' | string;
@@ -156,15 +157,7 @@ export async function saveLauncherState(
   patch: Partial<LauncherState>,
 ): Promise<LauncherState> {
   if (isTauriRuntime()) {
-    return invoke<LauncherState>('save_launcher_state', {
-      panelUrl: patch.panelUrl,
-      loader: patch.loader,
-      memoryMb: patch.memoryMb,
-      serverAddress: patch.serverAddress,
-      theme: patch.theme,
-      javaPath: patch.javaPath === undefined ? undefined : patch.javaPath,
-      autoConnect: patch.autoConnect,
-    });
+    return invoke<LauncherState>('save_launcher_state', { patch });
   }
   const cur = await getLauncherState();
   return { ...cur, ...patch };

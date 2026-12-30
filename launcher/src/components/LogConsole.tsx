@@ -34,11 +34,13 @@ export default function LogConsole({
     });
   }, [logs, levelFilter, query]);
 
+  const lastLogId = filteredLogs.length > 0 ? filteredLogs[filteredLogs.length - 1].id : 0;
+
   useEffect(() => {
     if (tab === 'logs' && autoScroll && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [filteredLogs.length, tab, autoScroll]);
+  }, [lastLogId, filteredLogs.length, tab, autoScroll]);
 
   const handleCopy = async () => {
     const text =
@@ -160,6 +162,7 @@ export default function LogConsole({
 
           <div
             ref={scrollRef}
+            data-testid="log-scroll-container"
             className="h-52 overflow-y-auto bg-black/45 border border-black p-2 font-mono text-[10.5px] leading-relaxed select-text"
           >
             {filteredLogs.length === 0 ? (
@@ -169,9 +172,9 @@ export default function LogConsole({
                   : '当前过滤条件下没有匹配的日志'}
               </div>
             ) : (
-              filteredLogs.map((entry, idx) => (
+              filteredLogs.map((entry) => (
                 <div
-                  key={`${entry.timestamp}-${idx}`}
+                  key={entry.id}
                   className="whitespace-pre-wrap break-all"
                   style={{ color: levelColor(entry.level) }}
                 >
