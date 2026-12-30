@@ -21,7 +21,9 @@ import {
   findIdentityConflict,
   flushStoreSync,
   getStore,
+  getStorePersistenceStatus,
   hashPasswordAsync,
+  invalidateFileCaches,
   MODS_UPLOAD_DIR,
   saveStore,
   scanHybridMods,
@@ -558,6 +560,12 @@ app.get('/api/bridge/config', (_req: Request, res: Response) => {
   });
 });
 
+// Exposes store.json persistence health (503 when writes are failing and retrying).
+app.get('/api/health', (_req: Request, res: Response) => {
+  const persistence = getStorePersistenceStatus();
+  res.status(persistence.persisted ? 200 : 503).json({ ok: persistence.persisted, store: persistence });
+});
+
 app.get('/api/bridge/personalization', async (_req: Request, res: Response) => {
   const store = getStore();
   await syncPendingPersonalizationIfNeeded();
@@ -656,6 +664,21 @@ app.post('/api/accounts/register', async (req: Request, res: Response) => {
     return;
   }
 
+  // Format validation has no shared-state dependency and can fail fast before the async hash.
+  let candidateDisplayName: string | undefined;
+  if (typeof displayName === 'string' && displayName.trim()) {
+    const check = validateChineseDisplayName(displayName);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    candidateDisplayName = check.value;
+  }
+
+  // scrypt yields to the event loop, so hash first and keep every uniqueness check + insertion
+  // in the synchronous critical section afterwards (no await between check and push).
+  const pw = await hashPasswordAsync(String(password));
+
   const store = getStore();
   // Cross-field uniqueness: prevent username/displayName collisions in BOTH directions.
   const takenIdentities = new Set<string>();
@@ -664,19 +687,13 @@ app.post('/api/accounts/register', async (req: Request, res: Response) => {
     if (a.displayName) takenIdentities.add(a.displayName.toLowerCase());
   }
 
-  let finalDisplayName: string | undefined;
-  if (typeof displayName === 'string' && displayName.trim()) {
-    const check = validateChineseDisplayName(displayName);
-    if (!check.ok) {
-      res.status(400).json({ error: check.error });
-      return;
-    }
-    if (findIdentityConflict(store, check.value)) {
+  let finalDisplayName = candidateDisplayName;
+  if (finalDisplayName) {
+    if (findIdentityConflict(store, finalDisplayName)) {
       res.status(409).json({ error: '该中文昵称已被现有账号的用户名或昵称占用，请换一个' });
       return;
     }
-    finalDisplayName = check.value;
-    takenIdentities.add(check.value.toLowerCase());
+    takenIdentities.add(finalDisplayName.toLowerCase());
   }
 
   const preferredRaw = typeof username === 'string' ? username.trim() : '';
@@ -700,7 +717,6 @@ app.post('/api/accounts/register', async (req: Request, res: Response) => {
     finalDisplayName = finalName;
   }
 
-  const pw = await hashPasswordAsync(String(password));
   const uuid = crypto.randomUUID();
   const uuidNoDash = uuid.replaceAll('-', '');
   const acc: AccountRecord = {
@@ -1750,7 +1766,9 @@ app.post('/api/distribution/mods/upload', requireAdmin, modUpload.single('file')
   }
 
   fs.mkdirSync(MODS_UPLOAD_DIR, { recursive: true });
-  fs.writeFileSync(path.join(MODS_UPLOAD_DIR, safeName), req.file.buffer);
+  const uploadedJarPath = path.join(MODS_UPLOAD_DIR, safeName);
+  fs.writeFileSync(uploadedJarPath, req.file.buffer);
+  invalidateFileCaches(uploadedJarPath);
 
   const now = new Date().toISOString();
   store.manifests.hybrid.mods = scanHybridMods(store.manifests.hybrid.mods);

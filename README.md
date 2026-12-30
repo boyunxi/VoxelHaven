@@ -46,8 +46,8 @@ VoxelHaven/
    - Tauri v2 桌面端已支持全异步命令、**真·一键进游戏 / 停止进程生命周期管理**、实时下载进度条以及可筛选/搜索/复制的 **实时游戏日志控制台 (`LogConsole`)**。
    - Arch/CachyOS Linux 打包原生桌面窗口前需安装：`sudo pacman -S webkit2gtk-4.1`。
 6. **全栈服务端性能优化**
-   - **Minecraft 服务端模组**：`RealmDataStore` 改为主线程一致性快照 + 独立 I/O 线程合并写盘 + 临时文件原子替换（不再在 tick 线程同步全量写 JSON）；面板同步 outbox 使用专用单线程守护执行器；桥接 HTTP 改用 Java 21 虚拟线程并流式传输模组 JAR；`ModuleManager` 缓存启用模块快照，方块破坏/死亡/快捷操作热路径不再逐模块查表；Tab/粒子/名称格式化路径去除 Optional 分配，TPS 滚动均值降为 O(1)；配置文件原子写入。
-   - **Web 管理后台服务端**：账号/令牌/UUID O(1) 哈希索引替代线性扫描；scrypt 密码校验改异步，避免阻塞事件循环；RSA 密钥内存缓存 + Yggdrasil 签名响应缓存；`store.json` 压缩序列化 + `setImmediate` 合并写盘 + 优雅停机强制落盘；内容寻址纹理启用强缓存；模组代理流式转发 + 在线模组列表短 TTL 缓存。
+   - **Minecraft 服务端模组**：`RealmDataStore` 改为主线程一致性快照 + 单槽位合并写盘（慢盘下只保留最新快照，磁盘失败退避重试）+ 临时文件原子替换（不再在 tick 线程同步全量写 JSON），停服 `flushSync` 以 FIFO 屏障显式等待最终快照落盘；面板同步 outbox 使用专用单线程守护执行器；桥接 HTTP 改用 Java 21 虚拟线程并流式传输模组 JAR；`ModuleManager` 缓存启用模块快照，方块破坏/死亡/快捷操作热路径不再逐模块查表；Tab/粒子/名称格式化路径去除 Optional 分配，TPS 滚动均值降为 O(1)；配置文件原子写入。
+   - **Web 管理后台服务端**：账号/令牌/UUID O(1) 哈希索引替代线性扫描；scrypt 密码校验改异步，避免阻塞事件循环（并在并发临界区复检身份唯一性）；RSA 密钥内存缓存 + Yggdrasil 签名响应缓存；`store.json` 压缩序列化 + `setImmediate` 合并写盘 + 失败指数退避自动重试 + 优雅停机强制落盘，`/api/health` 暴露持久化健康状态；文件哈希缓存基于 inode/ctime/纳秒级 mtime 失效；内容寻址纹理启用强缓存；模组代理流式转发 + 在线模组列表短 TTL 缓存。
    - **部署默认值**：`package-server.sh` 生成的启动脚本内置 G1GC 低停顿调优参数（`-Xms/-Xmx` 统一由 `SERVER_MEMORY` 控制），默认 `view-distance=8` / `simulation-distance=6` 与 `max-tick-time=60000`。
 
 ## 快速启动与打包

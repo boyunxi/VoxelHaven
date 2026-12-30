@@ -7,7 +7,9 @@ import { inspectModJar, type DetectedModLoader, type JarInspectionResult } from 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const SERVER_ROOT = path.resolve(__dirname, '..');
 export const PROJECT_ROOT = path.resolve(SERVER_ROOT, '..', '..');
-export const DATA_DIR = path.join(SERVER_ROOT, 'data');
+export const DATA_DIR = process.env.VOXELHAVEN_DATA_DIR
+  ? path.resolve(process.env.VOXELHAVEN_DATA_DIR)
+  : path.join(SERVER_ROOT, 'data');
 export const KEYS_DIR = path.join(DATA_DIR, 'keys');
 export const TEXTURES_DIR = path.join(DATA_DIR, 'uploads', 'textures');
 export const MODS_UPLOAD_DIR = path.join(DATA_DIR, 'uploads', 'mods');
@@ -271,12 +273,19 @@ export async function verifyPasswordAsync(password: string, hash: string, salt: 
   return crypto.timingSafeEqual(computed, expected);
 }
 
-const fileShaCache = new Map<string, { size: number; mtimeMs: number; sha256: string }>();
+function fileIdentity(stat: fs.BigIntStats): string {
+  // inode/device/ctime catch replacements that preserve size + mtime (cp -p, backup restore, atomic deploy).
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+const fileShaCache = new Map<string, { signature: string; size: number; sha256: string }>();
 
 export function computeSha256(filePath: string): { sha256: string; size: number } {
-  const stat = fs.statSync(filePath);
+  const stat = fs.statSync(filePath, { bigint: true });
+  const signature = fileIdentity(stat);
+  const size = Number(stat.size);
   const cached = fileShaCache.get(filePath);
-  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+  if (cached && cached.signature === signature) {
     return { sha256: cached.sha256, size: cached.size };
   }
   const hash = crypto.createHash('sha256');
@@ -291,8 +300,14 @@ export function computeSha256(filePath: string): { sha256: string; size: number 
     fs.closeSync(fd);
   }
   const sha256 = hash.digest('hex');
-  fileShaCache.set(filePath, { size: stat.size, mtimeMs: stat.mtimeMs, sha256 });
-  return { sha256, size: stat.size };
+  fileShaCache.set(filePath, { signature, size, sha256 });
+  return { sha256, size };
+}
+
+/** Drops cached hashes/inspection results for a path after an explicit overwrite. */
+export function invalidateFileCaches(filePath: string): void {
+  fileShaCache.delete(filePath);
+  uploadedJarCache.delete(filePath);
 }
 
 export function ensureDirs(): void {
@@ -341,23 +356,24 @@ function listModJars(dir: string): string[] {
 
 const uploadedJarCache = new Map<
   string,
-  { size: number; mtimeMs: number; sha256: string; info: JarInspectionResult }
+  { signature: string; size: number; sha256: string; info: JarInspectionResult }
 >();
 
 function uploadedModIdFromFileName(fileName: string): string {
   return `uploaded-${crypto.createHash('sha256').update(fileName).digest('hex').slice(0, 12)}`;
 }
 
-function inspectCachedUploadedJar(fullPath: string, fileName: string) {
-  const stat = fs.statSync(fullPath);
+export function inspectCachedUploadedJar(fullPath: string, fileName: string) {
+  const stat = fs.statSync(fullPath, { bigint: true });
+  const signature = fileIdentity(stat);
   const cached = uploadedJarCache.get(fullPath);
-  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+  if (cached && cached.signature === signature) {
     return cached;
   }
   const buf = fs.readFileSync(fullPath);
   const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
   const info = inspectModJar(buf, fileName);
-  const entry = { size: stat.size, mtimeMs: stat.mtimeMs, sha256, info };
+  const entry = { signature, size: Number(stat.size), sha256, info };
   uploadedJarCache.set(fullPath, entry);
   return entry;
 }
@@ -693,19 +709,47 @@ export function getStore(): StoreState {
 }
 
 let storeSaveHandle: NodeJS.Immediate | null = null;
+let storeRetryTimer: NodeJS.Timeout | null = null;
 let storeDirty = false;
+let storeRetryAttempt = 0;
+let storeLastError: string | null = null;
+let storeLastSuccessAt: string | null = null;
+const STORE_RETRY_BASE_MS = 250;
+const STORE_RETRY_MAX_MS = 5000;
+
+export interface StorePersistenceStatus {
+  dirty: boolean;
+  persisted: boolean;
+  pendingWrite: boolean;
+  retryAttempt: number;
+  retryScheduled: boolean;
+  lastError: string | null;
+  lastSuccessAt: string | null;
+}
+
+export function getStorePersistenceStatus(): StorePersistenceStatus {
+  return {
+    dirty: storeDirty,
+    persisted: !storeDirty,
+    pendingWrite: storeDirty && (storeSaveHandle !== null || storeRetryTimer !== null),
+    retryAttempt: storeRetryAttempt,
+    retryScheduled: storeRetryTimer !== null,
+    lastError: storeLastError,
+    lastSuccessAt: storeLastSuccessAt,
+  };
+}
 
 /**
  * Coalesces bursts of mutations into a single compact JSON write per event-loop turn and
- * swaps the file atomically, instead of pretty-printing and writing synchronously on every
- * request. On-disk failure keeps the store dirty and retries on the next flush.
+ * swaps the file atomically. Failed writes stay dirty and retry with exponential backoff while
+ * the failure is surfaced via getStorePersistenceStatus()/logs.
  */
 export function saveStore(store: StoreState): void {
   cachedStore = store;
   lookupIndex = null;
   lookupIndexSrc = null;
   storeDirty = true;
-  if (storeSaveHandle === null) {
+  if (storeSaveHandle === null && storeRetryTimer === null) {
     storeSaveHandle = setImmediate(() => {
       storeSaveHandle = null;
       writeStoreFile();
@@ -713,22 +757,40 @@ export function saveStore(store: StoreState): void {
   }
 }
 
+function scheduleStoreRetry(): void {
+  if (storeRetryTimer !== null) return;
+  storeRetryAttempt += 1;
+  const delayMs = Math.min(STORE_RETRY_MAX_MS, STORE_RETRY_BASE_MS * 2 ** Math.min(storeRetryAttempt - 1, 20));
+  storeRetryTimer = setTimeout(() => {
+    storeRetryTimer = null;
+    if (storeDirty) {
+      writeStoreFile();
+    }
+  }, delayMs);
+  storeRetryTimer.unref?.();
+}
+
 function writeStoreFile(): void {
-  if (!cachedStore) return;
+  if (!cachedStore || !storeDirty) return;
   const tmpFile = `${STORE_FILE}.tmp.${process.pid}.${Date.now()}`;
   try {
     ensureDirs();
     fs.writeFileSync(tmpFile, JSON.stringify(cachedStore), 'utf8');
     fs.renameSync(tmpFile, STORE_FILE);
     storeDirty = false;
+    storeRetryAttempt = 0;
+    storeLastError = null;
+    storeLastSuccessAt = new Date().toISOString();
   } catch (err) {
     storeDirty = true;
-    console.error('[VoxelHaven Store] Failed to persist store.json:', err);
+    storeLastError = err instanceof Error ? err.message : String(err);
+    console.error(`[VoxelHaven Store] Failed to persist store.json (retry #${storeRetryAttempt + 1}):`, storeLastError);
     try {
       fs.unlinkSync(tmpFile);
     } catch {
       /* ignore cleanup errors */
     }
+    scheduleStoreRetry();
   }
 }
 
@@ -737,6 +799,10 @@ export function flushStoreSync(): void {
   if (storeSaveHandle !== null) {
     clearImmediate(storeSaveHandle);
     storeSaveHandle = null;
+  }
+  if (storeRetryTimer !== null) {
+    clearTimeout(storeRetryTimer);
+    storeRetryTimer = null;
   }
   if (storeDirty && cachedStore) {
     writeStoreFile();
