@@ -920,76 +920,128 @@ fn ensure_neoforge_profile(
             74.0,
         );
 
-        let mut child = Command::new(java_executable)
-            .arg("-Djava.awt.headless=true")
-            .arg("-jar")
-            .arg(&installer_jar)
-            .arg("--installClient")
-            .arg(runtime_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("启动 NeoForge 安装器失败 ({java_executable}): {e}"))?;
+        let max_attempts = 2u32;
+        let mut last_error = String::new();
+        for attempt in 1..=max_attempts {
+            if attempt > 1 {
+                emit(
+                    on_progress,
+                    "loader",
+                    format!("NeoForge 安装器遇到网络抖动，正在第 {attempt} 次重试（已缓存库将跳过）..."),
+                    0,
+                    1,
+                    75.0,
+                );
+            }
+            let mut child = Command::new(java_executable)
+                .arg("-Djava.awt.headless=true")
+                .arg("-jar")
+                .arg(&installer_jar)
+                .arg("--installClient")
+                .arg(runtime_dir)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("启动 NeoForge 安装器失败 ({java_executable}): {e}"))?;
 
-        let tail_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+            let tail_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
 
-        std::thread::scope(|scope| {
-            let t_out = Arc::clone(&tail_lines);
-            let h_out = stdout.map(|out| {
-                scope.spawn(move || {
-                    for line in BufReader::new(out).lines().map_while(Result::ok) {
-                        let trimmed = line.trim().to_string();
-                        if !trimmed.is_empty() {
-                            if let Ok(mut buf) = t_out.lock() {
-                                buf.push(trimmed.clone());
-                                if buf.len() > 25 {
-                                    buf.remove(0);
+            let should_emit_line = |line: &str| -> bool {
+                // Suppress thousands of noisy `.class` extraction lines to avoid flooding UI IPC.
+                !line.ends_with(".class")
+                    && (line.contains("Considering library")
+                        || line.contains("Download")
+                        || line.contains("Processor:")
+                        || line.contains("Task:")
+                        || line.contains("Applying:")
+                        || line.contains("Injecting profile")
+                        || line.contains("Successfully installed")
+                        || line.contains("failed")
+                        || line.contains("error")
+                        || line.contains("Exception"))
+            };
+
+            std::thread::scope(|scope| {
+                let t_out = Arc::clone(&tail_lines);
+                let h_out = stdout.map(|out| {
+                    scope.spawn(move || {
+                        for line in BufReader::new(out).lines().map_while(Result::ok) {
+                            let trimmed = line.trim().to_string();
+                            if !trimmed.is_empty() {
+                                if let Ok(mut buf) = t_out.lock() {
+                                    buf.push(trimmed.clone());
+                                    if buf.len() > 25 {
+                                        buf.remove(0);
+                                    }
+                                }
+                                if should_emit_line(&trimmed) {
+                                    emit(
+                                        on_progress,
+                                        "loader",
+                                        format!("NeoForge: {trimmed}"),
+                                        0,
+                                        1,
+                                        78.0,
+                                    );
                                 }
                             }
-                            emit(on_progress, "loader", format!("NeoForge: {trimmed}"), 0, 1, 78.0);
                         }
-                    }
-                })
-            });
-            let t_err = Arc::clone(&tail_lines);
-            let h_err = stderr.map(|err| {
-                scope.spawn(move || {
-                    for line in BufReader::new(err).lines().map_while(Result::ok) {
-                        let trimmed = line.trim().to_string();
-                        if !trimmed.is_empty() {
-                            if let Ok(mut buf) = t_err.lock() {
-                                buf.push(trimmed.clone());
-                                if buf.len() > 25 {
-                                    buf.remove(0);
+                    })
+                });
+                let t_err = Arc::clone(&tail_lines);
+                let h_err = stderr.map(|err| {
+                    scope.spawn(move || {
+                        for line in BufReader::new(err).lines().map_while(Result::ok) {
+                            let trimmed = line.trim().to_string();
+                            if !trimmed.is_empty() {
+                                if let Ok(mut buf) = t_err.lock() {
+                                    buf.push(trimmed.clone());
+                                    if buf.len() > 25 {
+                                        buf.remove(0);
+                                    }
+                                }
+                                if should_emit_line(&trimmed) {
+                                    emit(
+                                        on_progress,
+                                        "loader",
+                                        format!("NeoForge: {trimmed}"),
+                                        0,
+                                        1,
+                                        78.0,
+                                    );
                                 }
                             }
-                            emit(on_progress, "loader", format!("NeoForge: {trimmed}"), 0, 1, 78.0);
                         }
-                    }
-                })
+                    })
+                });
+                if let Some(h) = h_out {
+                    let _ = h.join();
+                }
+                if let Some(h) = h_err {
+                    let _ = h.join();
+                }
             });
-            if let Some(h) = h_out {
-                let _ = h.join();
-            }
-            if let Some(h) = h_err {
-                let _ = h.join();
-            }
-        });
 
-        let status = child
-            .wait()
-            .map_err(|e| format!("等待 NeoForge 安装器结束失败: {e}"))?;
-        if !status.success() || !json_path.is_file() {
+            let status = child
+                .wait()
+                .map_err(|e| format!("等待 NeoForge 安装器结束失败: {e}"))?;
+            if status.success() && json_path.is_file() {
+                last_error.clear();
+                break;
+            }
             let tail = tail_lines
                 .lock()
                 .map(|b| b.join("\n"))
                 .unwrap_or_default();
-            return Err(format!(
+            last_error = format!(
                 "NeoForge {nf_version} 客户端安装失败 (exit {:?}):\n{tail}",
                 status.code()
-            ));
+            );
+        }
+        if !last_error.is_empty() {
+            return Err(last_error);
         }
     }
 
