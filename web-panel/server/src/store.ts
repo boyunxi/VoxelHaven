@@ -26,6 +26,7 @@ export interface AccountRecord {
   role: 'admin' | 'player';
   title: string;
   titleColor?: string;
+  equippedTitleId?: string | null;
   starCoins: number;
   skinHash?: string;
   skinModel?: 'default' | 'slim';
@@ -33,7 +34,25 @@ export interface AccountRecord {
   ownedCosmetics?: string[];
   equippedCapeId?: string | null;
   equippedTrailId?: string | null;
+  version?: number;
+  processedOpIds?: string[];
   createdAt: string;
+}
+
+export function findIdentityConflict(
+  store: StoreState,
+  candidate: string,
+  excludeAccountId?: string,
+): AccountRecord | undefined {
+  const needle = candidate.trim().toLowerCase();
+  if (!needle) return undefined;
+  return store.accounts.find((a) => {
+    if (excludeAccountId && a.id === excludeAccountId) return false;
+    return (
+      a.username.toLowerCase() === needle ||
+      (a.displayName && a.displayName.toLowerCase() === needle)
+    );
+  });
 }
 
 export interface ServerPersonalizationConfig {
@@ -130,6 +149,18 @@ export function normalizeAccountDefaults(acc: AccountRecord): boolean {
   }
   if (acc.equippedTrailId === undefined) {
     acc.equippedTrailId = null;
+    dirty = true;
+  }
+  if (acc.equippedTitleId === undefined) {
+    acc.equippedTitleId = null;
+    dirty = true;
+  }
+  if (typeof acc.version !== 'number' || !Number.isFinite(acc.version) || acc.version < 1) {
+    acc.version = 1;
+    dirty = true;
+  }
+  if (!Array.isArray(acc.processedOpIds)) {
+    acc.processedOpIds = [];
     dirty = true;
   }
   return dirty;

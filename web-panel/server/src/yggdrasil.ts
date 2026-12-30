@@ -88,10 +88,12 @@ export function serializeVoxelHavenAccount(acc: AccountRecord) {
     displayName: acc.displayName || acc.username,
     title: acc.title,
     titleColor: acc.titleColor || 'b',
+    equippedTitleId: acc.equippedTitleId || null,
     starCoins: acc.starCoins,
     ownedCosmetics: acc.ownedCosmetics || [],
     equippedCapeId: acc.equippedCapeId || null,
     equippedTrailId: acc.equippedTrailId || null,
+    version: acc.version || 1,
     skinUrl: acc.skinHash ? `/textures/${acc.skinHash}.png` : null,
     capeUrl: acc.capeHash ? `/textures/${acc.capeHash}.png` : null,
   };
