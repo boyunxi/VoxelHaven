@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
 export interface AuthProfile {
   mode: 'offline' | 'yggdrasil';
@@ -16,7 +17,62 @@ export interface LauncherState {
   memoryMb: number;
   serverAddress: string;
   theme: string;
+  javaPath?: string | null;
+  autoConnect: boolean;
   profile: AuthProfile;
+}
+
+export interface JavaCandidate {
+  path: string;
+  majorVersion: number;
+  versionString: string;
+  vendor: string;
+  source: string;
+  isRecommended: boolean;
+}
+
+export interface JavaDetectionReport {
+  recommended: JavaCandidate | null;
+  candidates: JavaCandidate[];
+  customPath: string | null;
+  warning: string | null;
+}
+
+export interface BootstrapProgress {
+  stage: string;
+  message: string;
+  current: number;
+  total: number;
+  percent: number;
+}
+
+export interface GameLogEvent {
+  timestamp: string;
+  stream: 'stdout' | 'stderr' | 'system' | string;
+  level: 'INFO' | 'WARN' | 'ERROR' | 'SYSTEM' | string;
+  line: string;
+}
+
+export interface GameStateEvent {
+  running: boolean;
+  pid: number | null;
+  loader: string | null;
+  exitCode: number | null;
+  message: string;
+}
+
+export interface RuntimeSummary {
+  versionId: string;
+  mainClass: string;
+  classpathCount: number;
+  modulePathCount: number;
+  assetsTotal: number;
+  assetsDownloaded: number;
+  librariesDownloaded: number;
+  authlibVersion: string | null;
+  authlibCached: boolean;
+  runtimeDir: string;
+  javaExecutable: string;
 }
 
 export interface SyncReport {
@@ -57,6 +113,20 @@ export interface DistributionManifest {
   mods: ManifestMod[];
 }
 
+export interface PrepareAndSyncResult {
+  report: SyncReport;
+  runtime: RuntimeSummary;
+  launchCommand: string;
+  manifest: DistributionManifest;
+}
+
+export interface LaunchResult {
+  pid: number;
+  launchCommand: string;
+  runtime: RuntimeSummary;
+  report: SyncReport;
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
@@ -71,6 +141,8 @@ export async function getLauncherState(): Promise<LauncherState> {
     memoryMb: 4096,
     serverAddress: '127.0.0.1:25565',
     theme: 'CLASSIC_OAK',
+    javaPath: null,
+    autoConnect: false,
     profile: {
       mode: 'offline',
       username: 'VoxelPlayer',
@@ -80,7 +152,9 @@ export async function getLauncherState(): Promise<LauncherState> {
   };
 }
 
-export async function saveLauncherState(patch: Partial<LauncherState>): Promise<LauncherState> {
+export async function saveLauncherState(
+  patch: Partial<LauncherState>,
+): Promise<LauncherState> {
   if (isTauriRuntime()) {
     return invoke<LauncherState>('save_launcher_state', {
       panelUrl: patch.panelUrl,
@@ -88,10 +162,24 @@ export async function saveLauncherState(patch: Partial<LauncherState>): Promise<
       memoryMb: patch.memoryMb,
       serverAddress: patch.serverAddress,
       theme: patch.theme,
+      javaPath: patch.javaPath === undefined ? undefined : patch.javaPath,
+      autoConnect: patch.autoConnect,
     });
   }
   const cur = await getLauncherState();
   return { ...cur, ...patch };
+}
+
+export async function detectJavaRuntimes(): Promise<JavaDetectionReport> {
+  if (isTauriRuntime()) {
+    return invoke<JavaDetectionReport>('detect_java_runtimes');
+  }
+  return {
+    recommended: null,
+    candidates: [],
+    customPath: null,
+    warning: '浏览器预览模式下不执行本地 Java 探测（请在 Tauri 客户端中运行）',
+  };
 }
 
 export async function fetchManifest(loader: LoaderKind): Promise<DistributionManifest> {
@@ -119,18 +207,62 @@ export async function loginAccount(
   };
 }
 
-export async function syncAndPrepare(
+export async function prepareAndSync(
   loader: LoaderKind,
   selectedOptionalIds?: string[],
-): Promise<{ report: SyncReport; launchCommand: string; manifest: DistributionManifest }> {
+): Promise<PrepareAndSyncResult> {
   if (isTauriRuntime()) {
-    return invoke('sync_and_prepare', { loader, selectedOptionalIds });
+    return invoke<PrepareAndSyncResult>('prepare_and_sync', { loader, selectedOptionalIds });
   }
-  throw new Error('请在 Tauri 桌面客户端中执行本地模组 SHA-256 同步与启动');
+  throw new Error('请在 Tauri 桌面客户端中执行运行时准备与模组同步');
 }
 
-export async function launchGame(
+export async function oneClickLaunch(
   loader: LoaderKind,
-): Promise<{ pid: number; launchCommand: string }> {
-  return invoke('launch_game', { loader });
+  selectedOptionalIds?: string[],
+): Promise<LaunchResult> {
+  if (isTauriRuntime()) {
+    return invoke<LaunchResult>('one_click_launch', { loader, selectedOptionalIds });
+  }
+  throw new Error('请在 Tauri 桌面客户端中一键启动游戏');
+}
+
+export async function stopGame(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>('stop_game');
+  }
+  return false;
+}
+
+export async function getGameLogs(): Promise<GameLogEvent[]> {
+  if (isTauriRuntime()) {
+    return invoke<GameLogEvent[]>('get_game_logs');
+  }
+  return [];
+}
+
+export async function getGameStatus(): Promise<GameStateEvent> {
+  if (isTauriRuntime()) {
+    return invoke<GameStateEvent>('get_game_status');
+  }
+  return { running: false, pid: null, loader: null, exitCode: null, message: '预览模式' };
+}
+
+const noopUnlisten: UnlistenFn = () => {};
+
+export async function onBootstrapProgress(
+  cb: (payload: BootstrapProgress) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return noopUnlisten;
+  return listen<BootstrapProgress>('launcher://progress', (event) => cb(event.payload));
+}
+
+export async function onGameLog(cb: (payload: GameLogEvent) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return noopUnlisten;
+  return listen<GameLogEvent>('launcher://game-log', (event) => cb(event.payload));
+}
+
+export async function onGameState(cb: (payload: GameStateEvent) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return noopUnlisten;
+  return listen<GameStateEvent>('launcher://game-state', (event) => cb(event.payload));
 }
