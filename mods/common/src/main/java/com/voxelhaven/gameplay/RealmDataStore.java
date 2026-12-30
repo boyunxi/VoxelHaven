@@ -36,8 +36,15 @@ public class RealmDataStore {
     public static class PlayerRecord {
         public String uuid;
         public String name;
+        public String displayName;
         public int starCoins;
         public String title;
+        public String titleColor = "b";
+        public List<String> ownedCosmetics = new ArrayList<>();
+        public String equippedCapeId;
+        public String equippedTrailId;
+        public String lastCheckinDate;
+        public int checkinStreak;
         public String homeDim;
         public int homeX;
         public int homeY;
@@ -118,14 +125,65 @@ public class RealmDataStore {
             rec = new PlayerRecord();
             rec.uuid = key;
             rec.name = player.getGameProfile().getName();
+            rec.displayName = rec.name;
             rec.starCoins = VoxelHavenConfig.get().startingCoins;
             rec.title = "初来乍到";
+            rec.titleColor = "b";
+            rec.ownedCosmetics = new ArrayList<>();
             rec.lastSeenEpochMs = System.currentTimeMillis();
             state.players.put(key, rec);
             save();
         } else {
             rec.name = player.getGameProfile().getName();
+            if (rec.displayName == null || rec.displayName.isBlank()) {
+                rec.displayName = rec.name;
+            }
+            if (rec.titleColor == null || rec.titleColor.isBlank()) {
+                rec.titleColor = "b";
+            }
+            if (rec.ownedCosmetics == null) {
+                rec.ownedCosmetics = new ArrayList<>();
+            }
             rec.lastSeenEpochMs = System.currentTimeMillis();
+        }
+        return rec;
+    }
+
+    public synchronized boolean isDisplayNameTaken(String candidate, UUID excludeUuid) {
+        if (candidate == null || candidate.isBlank()) {
+            return false;
+        }
+        String needle = candidate.trim().toLowerCase();
+        String exclude = excludeUuid != null ? excludeUuid.toString() : "";
+        for (PlayerRecord rec : state.players.values()) {
+            if (rec.uuid != null && rec.uuid.equals(exclude)) continue;
+            String cur = (rec.displayName != null && !rec.displayName.isBlank()) ? rec.displayName : rec.name;
+            if (cur != null && cur.toLowerCase().equals(needle)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public synchronized PlayerRecord getOrCreateByUuid(String uuid, String fallbackName) {
+        PlayerRecord rec = state.players.get(uuid);
+        if (rec == null) {
+            rec = new PlayerRecord();
+            rec.uuid = uuid;
+            rec.name = fallbackName != null ? fallbackName : uuid;
+            rec.displayName = rec.name;
+            rec.starCoins = VoxelHavenConfig.get().startingCoins;
+            rec.title = "初来乍到";
+            rec.titleColor = "b";
+            rec.ownedCosmetics = new ArrayList<>();
+            rec.lastSeenEpochMs = System.currentTimeMillis();
+            state.players.put(uuid, rec);
+        }
+        if (rec.ownedCosmetics == null) {
+            rec.ownedCosmetics = new ArrayList<>();
+        }
+        if (rec.titleColor == null || rec.titleColor.isBlank()) {
+            rec.titleColor = "b";
         }
         return rec;
     }

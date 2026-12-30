@@ -34,7 +34,9 @@ public final class VoxelHudOverlay {
 
         // Corner info panel
         List<String> lines = new ArrayList<>();
-        lines.add("§6✦ " + ClientProfileState.getTitle() + " §7| §e" + ClientProfileState.getStarCoins() + " 星币");
+        String nick = ClientProfileState.getDisplayName();
+        String nameLabel = (nick != null && !nick.isBlank()) ? nick : mc.player.getGameProfile().getName();
+        lines.add("§6✦ " + nameLabel + " §7[" + ClientProfileState.getTitle() + "] §e" + ClientProfileState.getStarCoins() + " 星币");
         if (cfg.showCoords) {
             BlockPos pos = mc.player.blockPosition();
             lines.add("§fXYZ: §b" + pos.getX() + " " + pos.getY() + " " + pos.getZ());

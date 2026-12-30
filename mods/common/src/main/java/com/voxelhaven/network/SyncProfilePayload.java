@@ -10,12 +10,16 @@ import java.util.ArrayList;
 import java.util.List;
 
 public record SyncProfilePayload(
+        String displayName,
         String title,
         int starCoins,
         String serverMotd,
         int waystoneCost,
         List<String> allowedModules,
-        List<WaystoneEntry> waystones
+        List<WaystoneEntry> waystones,
+        String equippedCapeId,
+        String equippedTrailId,
+        List<String> ownedCosmetics
 ) implements CustomPacketPayload {
 
     public record WaystoneEntry(String name, String dimension, int x, int y, int z) {
@@ -28,6 +32,7 @@ public record SyncProfilePayload(
             StreamCodec.of(SyncProfilePayload::encode, SyncProfilePayload::decode);
 
     private static void encode(RegistryFriendlyByteBuf buf, SyncProfilePayload payload) {
+        buf.writeUtf(payload.displayName != null ? payload.displayName : "", 64);
         buf.writeUtf(payload.title, 64);
         buf.writeVarInt(payload.starCoins);
         buf.writeUtf(payload.serverMotd, 256);
@@ -44,9 +49,17 @@ public record SyncProfilePayload(
             buf.writeVarInt(entry.y);
             buf.writeVarInt(entry.z);
         }
+        buf.writeUtf(payload.equippedCapeId != null ? payload.equippedCapeId : "", 64);
+        buf.writeUtf(payload.equippedTrailId != null ? payload.equippedTrailId : "", 64);
+        List<String> owned = payload.ownedCosmetics != null ? payload.ownedCosmetics : List.of();
+        buf.writeVarInt(owned.size());
+        for (String id : owned) {
+            buf.writeUtf(id, 64);
+        }
     }
 
     private static SyncProfilePayload decode(RegistryFriendlyByteBuf buf) {
+        String displayName = buf.readUtf(64);
         String title = buf.readUtf(64);
         int starCoins = buf.readVarInt();
         String serverMotd = buf.readUtf(256);
@@ -67,7 +80,25 @@ public record SyncProfilePayload(
                     buf.readVarInt()
             ));
         }
-        return new SyncProfilePayload(title, starCoins, serverMotd, waystoneCost, allowedModules, waystones);
+        String cape = buf.readUtf(64);
+        String trail = buf.readUtf(64);
+        int ownedCount = buf.readVarInt();
+        List<String> owned = new ArrayList<>(Math.min(ownedCount, 128));
+        for (int i = 0; i < ownedCount; i++) {
+            owned.add(buf.readUtf(64));
+        }
+        return new SyncProfilePayload(
+                displayName,
+                title,
+                starCoins,
+                serverMotd,
+                waystoneCost,
+                allowedModules,
+                waystones,
+                cape.isEmpty() ? null : cape,
+                trail.isEmpty() ? null : trail,
+                owned
+        );
     }
 
     @Override

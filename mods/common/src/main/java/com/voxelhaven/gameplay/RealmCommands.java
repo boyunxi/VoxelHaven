@@ -10,6 +10,9 @@ import com.voxelhaven.compat.PlatformServices;
 import com.voxelhaven.config.VoxelHavenConfig;
 import com.voxelhaven.modules.IVoxelModule;
 import com.voxelhaven.modules.ModuleManager;
+import com.voxelhaven.server.PanelSyncClient;
+import com.voxelhaven.server.ServerCosmeticsCatalog;
+import com.voxelhaven.server.ServerPersonalizationService;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityArgument;
@@ -120,6 +123,8 @@ public final class RealmCommands {
                                             fromRec.starCoins -= amount;
                                             toRec.starCoins += amount;
                                             store.save();
+                                            PanelSyncClient.pushAccountSyncAsync(fromRec);
+                                            PanelSyncClient.pushAccountSyncAsync(toRec);
                                             VoxelHavenCommon.syncPlayerProfile(from);
                                             VoxelHavenCommon.syncPlayerProfile(to);
                                             ctx.getSource().sendSuccess(() -> Component.literal("§a已向 §e" + to.getGameProfile().getName() + " §a转账 §6" + amount + " 星币"), false);
@@ -140,10 +145,67 @@ public final class RealmCommands {
                                     RealmDataStore.PlayerRecord rec = store.getOrCreatePlayer(player);
                                     rec.title = raw;
                                     store.save();
+                                    ServerPersonalizationService.applyScoreboardTeam(player, rec);
+                                    PlatformServices.EVENTS.refreshPlayerNames(player);
+                                    PanelSyncClient.pushAccountSyncAsync(rec);
                                     VoxelHavenCommon.syncPlayerProfile(player);
                                     ctx.getSource().sendSuccess(() -> Component.literal("§a已更新个性化称号为: §b[" + raw + "]"), false);
                                     return 1;
                                 })))
+                .then(Commands.literal("nick")
+                        .then(Commands.argument("chineseName", StringArgumentType.greedyString())
+                                .executes(ctx -> {
+                                    ServerPlayer player = ctx.getSource().getPlayerOrException();
+                                    String raw = StringArgumentType.getString(ctx, "chineseName").trim();
+                                    String err = ServerPersonalizationService.setPlayerDisplayName(player, raw);
+                                    if (err != null) {
+                                        ctx.getSource().sendFailure(Component.literal(err));
+                                        return 0;
+                                    }
+                                    ctx.getSource().sendSuccess(() -> Component.literal("§a中文昵称已更新为: §e" + raw + " §7（已在 Tab、聊天与头顶同步）"), false);
+                                    return 1;
+                                })))
+                .then(Commands.literal("checkin").executes(ctx -> {
+                    ServerPlayer player = ctx.getSource().getPlayerOrException();
+                    String msg = ServerPersonalizationService.performDailyCheckin(player);
+                    ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
+                    return 1;
+                }))
+                .then(Commands.literal("shop").executes(ctx -> {
+                    StringBuilder sb = new StringBuilder("§6=== 体素秘境 · 星币装扮商城 ===");
+                    for (ServerCosmeticsCatalog.Item item : ServerCosmeticsCatalog.getAll()) {
+                        String tag = switch (item.type()) {
+                            case CAPE -> "§b[披风]";
+                            case TRAIL -> "§d[光环]";
+                            case TITLE -> "§e[称号]";
+                        };
+                        sb.append("\n").append(tag).append(" §f").append(item.name())
+                                .append(" §7(").append(item.id()).append(") - §6").append(item.price()).append(" 星币");
+                    }
+                    sb.append("\n§7购买: §e/vh buy <id> §7| 装备: §e/vh equip <cape|trail|title> <id|none>");
+                    ctx.getSource().sendSuccess(() -> Component.literal(sb.toString()), false);
+                    return 1;
+                }))
+                .then(Commands.literal("buy")
+                        .then(Commands.argument("itemId", StringArgumentType.word())
+                                .executes(ctx -> {
+                                    ServerPlayer player = ctx.getSource().getPlayerOrException();
+                                    String id = StringArgumentType.getString(ctx, "itemId");
+                                    String msg = ServerPersonalizationService.buyCosmetic(player, id);
+                                    ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
+                                    return 1;
+                                })))
+                .then(Commands.literal("equip")
+                        .then(Commands.argument("type", StringArgumentType.word())
+                                .then(Commands.argument("itemId", StringArgumentType.word())
+                                        .executes(ctx -> {
+                                            ServerPlayer player = ctx.getSource().getPlayerOrException();
+                                            String type = StringArgumentType.getString(ctx, "type");
+                                            String id = StringArgumentType.getString(ctx, "itemId");
+                                            String msg = ServerPersonalizationService.equipCosmetic(player, type, id);
+                                            ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
+                                            return 1;
+                                        }))))
                 .then(Commands.literal("waystones").executes(ctx -> {
                     RealmDataStore store = VoxelHavenCommon.getDataStore();
                     if (store == null) return 0;
@@ -220,6 +282,7 @@ public final class RealmCommands {
                                                     RealmDataStore.PlayerRecord rec = store.getOrCreatePlayer(target);
                                                     rec.starCoins += coins;
                                                     store.save();
+                                                    PanelSyncClient.pushAccountSyncAsync(rec);
                                                     VoxelHavenCommon.syncPlayerProfile(target);
                                                     ctx.getSource().sendSuccess(() -> Component.literal(
                                                             "§a已发放 §6" + coins + " 星币 §a给 §e" + target.getGameProfile().getName()), true);

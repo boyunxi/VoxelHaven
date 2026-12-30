@@ -14,6 +14,8 @@ import com.voxelhaven.config.VoxelHavenConfig;
 import com.voxelhaven.gameplay.RealmDataStore;
 import com.voxelhaven.modules.IVoxelModule;
 import com.voxelhaven.modules.ModuleManager;
+import com.voxelhaven.server.ServerModScanner;
+import com.voxelhaven.server.ServerPersonalizationService;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.network.chat.Component;
@@ -23,7 +25,10 @@ import net.minecraft.server.level.ServerPlayer;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -95,6 +100,10 @@ public class ServerBridgeHttp {
             httpServer.createContext("/api/modules/toggle", ex -> handleAuth(ex, this::handleModuleToggle));
             httpServer.createContext("/api/command", ex -> handleAuth(ex, this::handleCommand));
             httpServer.createContext("/api/logs", ex -> handleAuth(ex, this::handleLogs));
+            httpServer.createContext("/api/server-mods/download/", ex -> handleAuth(ex, this::handleServerModDownload));
+            httpServer.createContext("/api/server-mods", ex -> handleAuth(ex, this::handleServerMods));
+            httpServer.createContext("/api/personalization", ex -> handleAuth(ex, this::handlePersonalization));
+            httpServer.createContext("/api/player/sync-account", ex -> handleAuth(ex, this::handlePlayerAccountSync));
             httpServer.setExecutor(Executors.newFixedThreadPool(2, r -> {
                 Thread t = new Thread(r, "VoxelHaven-Bridge");
                 t.setDaemon(true);
@@ -138,6 +147,10 @@ public class ServerBridgeHttp {
         }
         double rawMspt = server.getAverageTickTimeNanos() / 1_000_000.0;
         lastMspt = Math.round(rawMspt * 100.0) / 100.0;
+    }
+
+    public double getLastTps() {
+        return lastTps;
     }
 
     public synchronized void appendLog(String level, String message) {
@@ -210,8 +223,12 @@ public class ServerBridgeHttp {
                 ServerPlayer sp = onlineMap.remove(rec.uuid);
                 item.put("uuid", rec.uuid);
                 item.put("name", rec.name);
+                item.put("displayName", rec.displayName != null ? rec.displayName : rec.name);
                 item.put("title", rec.title);
+                item.put("titleColor", rec.titleColor != null ? rec.titleColor : "b");
                 item.put("starCoins", rec.starCoins);
+                item.put("equippedCapeId", rec.equippedCapeId);
+                item.put("equippedTrailId", rec.equippedTrailId);
                 item.put("online", sp != null);
                 item.put("ping", sp != null ? sp.connection.latency() : 0);
                 item.put("x", sp != null ? sp.getBlockX() : rec.homeX);
@@ -352,6 +369,177 @@ public class ServerBridgeHttp {
             snapshot = new ArrayList<>(logs);
         }
         sendJson(ex, 200, Map.of("logs", snapshot));
+    }
+
+    private void handleServerMods(HttpExchange ex) throws IOException {
+        List<Map<String, Object>> mods = ServerModScanner.scanServerMods();
+        sendJson(ex, 200, Map.of("mods", mods));
+    }
+
+    private void handleServerModDownload(HttpExchange ex) throws IOException {
+        String path = ex.getRequestURI().getPath();
+        String prefix = "/api/server-mods/download/";
+        if (!path.startsWith(prefix)) {
+            sendJson(ex, 404, Map.of("error", "Not found"));
+            return;
+        }
+        String fileName = URLDecoder.decode(path.substring(prefix.length()), StandardCharsets.UTF_8);
+        var opt = ServerModScanner.resolveSafeModFile(fileName);
+        if (opt.isEmpty()) {
+            sendJson(ex, 404, Map.of("error", "Mod file not found or forbidden"));
+            return;
+        }
+        Path jar = opt.get();
+        byte[] bytes = Files.readAllBytes(jar);
+        ex.getResponseHeaders().set("Content-Type", "application/java-archive");
+        ex.getResponseHeaders().set("Content-Disposition", "attachment; filename=\"" + jar.getFileName() + "\"");
+        ex.sendResponseHeaders(200, bytes.length);
+        try (OutputStream os = ex.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+
+    private void handlePersonalization(HttpExchange ex) throws IOException {
+        VoxelHavenConfig cfg = VoxelHavenConfig.get();
+        if ("GET".equalsIgnoreCase(ex.getRequestMethod())) {
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("welcomeTitle", cfg.welcomeTitle);
+            body.put("welcomeSubtitle", cfg.welcomeSubtitle);
+            body.put("tabHeader", cfg.tabHeader);
+            body.put("tabFooter", cfg.tabFooter);
+            body.put("chatFormatEnabled", cfg.chatFormatEnabled);
+            body.put("dailyCheckinBaseCoins", cfg.dailyCheckinBaseCoins);
+            body.put("nickChangeCostCoins", cfg.nickChangeCostCoins);
+            body.put("excludedClientMods", cfg.excludedClientMods != null ? cfg.excludedClientMods : List.of());
+            sendJson(ex, 200, body);
+            return;
+        }
+        if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+            sendJson(ex, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        String raw = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        JsonObject obj;
+        try {
+            JsonElement parsed = GSON.fromJson(raw, JsonElement.class);
+            obj = (parsed != null && parsed.isJsonObject()) ? parsed.getAsJsonObject() : null;
+        } catch (JsonParseException e) {
+            obj = null;
+        }
+        if (obj == null) {
+            sendJson(ex, 400, Map.of("error", "Expected JSON object"));
+            return;
+        }
+        if (obj.has("welcomeTitle") && obj.get("welcomeTitle").isJsonPrimitive()) {
+            cfg.welcomeTitle = obj.get("welcomeTitle").getAsString();
+        }
+        if (obj.has("welcomeSubtitle") && obj.get("welcomeSubtitle").isJsonPrimitive()) {
+            cfg.welcomeSubtitle = obj.get("welcomeSubtitle").getAsString();
+        }
+        if (obj.has("tabHeader") && obj.get("tabHeader").isJsonPrimitive()) {
+            cfg.tabHeader = obj.get("tabHeader").getAsString();
+        }
+        if (obj.has("tabFooter") && obj.get("tabFooter").isJsonPrimitive()) {
+            cfg.tabFooter = obj.get("tabFooter").getAsString();
+        }
+        if (obj.has("chatFormatEnabled") && obj.get("chatFormatEnabled").isJsonPrimitive()) {
+            cfg.chatFormatEnabled = obj.get("chatFormatEnabled").getAsBoolean();
+        }
+        if (obj.has("dailyCheckinBaseCoins") && obj.get("dailyCheckinBaseCoins").isJsonPrimitive()) {
+            cfg.dailyCheckinBaseCoins = Math.max(0, Math.min(10000, obj.get("dailyCheckinBaseCoins").getAsInt()));
+        }
+        if (obj.has("nickChangeCostCoins") && obj.get("nickChangeCostCoins").isJsonPrimitive()) {
+            cfg.nickChangeCostCoins = Math.max(0, Math.min(10000, obj.get("nickChangeCostCoins").getAsInt()));
+        }
+        if (obj.has("excludedClientMods") && obj.get("excludedClientMods").isJsonArray()) {
+            List<String> excluded = new ArrayList<>();
+            for (JsonElement el : obj.getAsJsonArray("excludedClientMods")) {
+                if (el.isJsonPrimitive()) excluded.add(el.getAsString().trim());
+            }
+            cfg.excludedClientMods = excluded;
+        }
+        cfg.save();
+        server.execute(() -> {
+            RealmDataStore store = VoxelHavenCommon.getDataStore();
+            if (store != null) {
+                for (ServerPlayer sp : server.getPlayerList().getPlayers()) {
+                    RealmDataStore.PlayerRecord rec = store.getOrCreatePlayer(sp);
+                    ServerPersonalizationService.sendTabListPacket(server, sp, rec);
+                }
+            }
+        });
+        appendLog("INFO", "Server personalization updated via Web Panel");
+        sendJson(ex, 200, Map.of("ok", true));
+    }
+
+    private void handlePlayerAccountSync(HttpExchange ex) throws IOException {
+        if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+            sendJson(ex, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        String raw = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        JsonObject obj;
+        try {
+            JsonElement parsed = GSON.fromJson(raw, JsonElement.class);
+            obj = (parsed != null && parsed.isJsonObject()) ? parsed.getAsJsonObject() : null;
+        } catch (JsonParseException e) {
+            obj = null;
+        }
+        if (obj == null || !obj.has("uuid") || !obj.get("uuid").isJsonPrimitive()) {
+            sendJson(ex, 400, Map.of("error", "Missing uuid"));
+            return;
+        }
+        String uuid = obj.get("uuid").getAsString().trim();
+        String fallbackName = obj.has("username") && obj.get("username").isJsonPrimitive()
+                ? obj.get("username").getAsString()
+                : uuid;
+        JsonObject finalObj = obj;
+        server.execute(() -> {
+            RealmDataStore store = VoxelHavenCommon.getDataStore();
+            if (store == null) return;
+            RealmDataStore.PlayerRecord rec = store.getOrCreateByUuid(uuid, fallbackName);
+            if (finalObj.has("displayName") && finalObj.get("displayName").isJsonPrimitive()) {
+                rec.displayName = finalObj.get("displayName").getAsString();
+            }
+            if (finalObj.has("title") && finalObj.get("title").isJsonPrimitive()) {
+                rec.title = finalObj.get("title").getAsString();
+            }
+            if (finalObj.has("titleColor") && finalObj.get("titleColor").isJsonPrimitive()) {
+                rec.titleColor = finalObj.get("titleColor").getAsString();
+            }
+            if (finalObj.has("starCoins") && finalObj.get("starCoins").isJsonPrimitive()) {
+                rec.starCoins = Math.max(0, finalObj.get("starCoins").getAsInt());
+            }
+            if (finalObj.has("ownedCosmetics") && finalObj.get("ownedCosmetics").isJsonArray()) {
+                List<String> owned = new ArrayList<>();
+                for (JsonElement el : finalObj.getAsJsonArray("ownedCosmetics")) {
+                    if (el.isJsonPrimitive()) owned.add(el.getAsString());
+                }
+                rec.ownedCosmetics = owned;
+            }
+            if (finalObj.has("equippedCapeId")) {
+                rec.equippedCapeId = finalObj.get("equippedCapeId").isJsonNull()
+                        ? null
+                        : finalObj.get("equippedCapeId").getAsString();
+            }
+            if (finalObj.has("equippedTrailId")) {
+                rec.equippedTrailId = finalObj.get("equippedTrailId").isJsonNull()
+                        ? null
+                        : finalObj.get("equippedTrailId").getAsString();
+            }
+            store.save();
+            for (ServerPlayer sp : server.getPlayerList().getPlayers()) {
+                if (sp.getUUID().toString().equalsIgnoreCase(uuid)) {
+                    ServerPersonalizationService.applyScoreboardTeam(sp, rec);
+                    PlatformServices.EVENTS.refreshPlayerNames(sp);
+                    ServerPersonalizationService.sendTabListPacket(server, sp, rec);
+                    VoxelHavenCommon.syncPlayerProfile(sp);
+                    break;
+                }
+            }
+        });
+        appendLog("SYNC", "Synced account profile for " + fallbackName + " from Web Panel");
+        sendJson(ex, 200, Map.of("ok", true));
     }
 
     private void sendJson(HttpExchange ex, int status, Object payload) throws IOException {
