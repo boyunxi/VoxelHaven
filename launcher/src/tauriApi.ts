@@ -18,6 +18,49 @@ export interface AuthProfile {
   equippedTrailId?: string | null;
   skinUrl?: string | null;
   capeUrl?: string | null;
+  skinModel?: 'default' | 'slim';
+}
+
+export interface SavedServer {
+  id: string;
+  name: string;
+  address: string;
+  loader?: string | null;
+}
+
+export interface JavaInstallResult {
+  candidate: JavaCandidate;
+  installDir: string;
+  version: string;
+  alreadyInstalled: boolean;
+}
+
+export interface ServerPingResult {
+  address: string;
+  online: boolean;
+  latencyMs?: number | null;
+  motd?: string | null;
+  versionName?: string | null;
+  protocol?: number | null;
+  playersOnline?: number | null;
+  playersMax?: number | null;
+  samplePlayers: string[];
+  favicon?: string | null;
+  error?: string | null;
+}
+
+export interface ManifestExtra {
+  id: string;
+  name: string;
+  fileName: string;
+  targetDir: 'resourcepacks' | 'config' | string;
+  size: number;
+  sha256: string;
+  required: boolean;
+  enabled: boolean;
+  overwriteExisting: boolean;
+  description: string;
+  downloadUrl: string;
 }
 
 export interface CosmeticItem {
@@ -50,6 +93,7 @@ export interface LauncherState {
   theme: string;
   javaPath?: string | null;
   autoConnect: boolean;
+  savedServers: SavedServer[];
   profile: AuthProfile;
 }
 
@@ -115,6 +159,10 @@ export interface SyncReport {
   verified: string[];
   removed: string[];
   skippedOptional: string[];
+  extrasDownloaded?: string[];
+  extrasVerified?: string[];
+  extrasSkipped?: string[];
+  extrasRemoved?: string[];
   timestamp: string;
 }
 
@@ -145,6 +193,7 @@ export interface DistributionManifest {
   updatedAt: string;
   serverLiveOnline?: boolean;
   mods: ManifestMod[];
+  extras?: ManifestExtra[];
 }
 
 export interface PrepareAndSyncResult {
@@ -177,6 +226,7 @@ export async function getLauncherState(): Promise<LauncherState> {
     theme: 'CLASSIC_OAK',
     javaPath: null,
     autoConnect: true,
+    savedServers: [],
     profile: {
       mode: 'offline',
       username: 'VoxelPlayer',
@@ -186,6 +236,7 @@ export async function getLauncherState(): Promise<LauncherState> {
       title: '离线旅人',
       starCoins: 0,
       ownedCosmetics: [],
+      skinModel: 'default',
     },
   };
 }
@@ -319,6 +370,51 @@ export async function equipCosmetic(
     return invoke<AuthProfile>('equip_cosmetic', { itemType, itemId });
   }
   throw new Error('请在 Tauri 客户端中装备装扮');
+}
+
+export async function installJava21(): Promise<JavaInstallResult> {
+  if (isTauriRuntime()) {
+    return invoke<JavaInstallResult>('install_java21');
+  }
+  throw new Error('请在 Tauri 桌面客户端中一键安装便携版 Java 21');
+}
+
+export async function pingServer(address: string): Promise<ServerPingResult> {
+  if (isTauriRuntime()) {
+    return invoke<ServerPingResult>('ping_server', { address });
+  }
+  return {
+    address,
+    online: false,
+    samplePlayers: [],
+    error: '浏览器预览模式下不执行 TCP SLP 测速（请在 Tauri 客户端中运行）',
+  };
+}
+
+export async function uploadPlayerSkin(
+  pngBase64: string,
+  model: 'default' | 'slim',
+): Promise<AuthProfile> {
+  if (isTauriRuntime()) {
+    return invoke<AuthProfile>('upload_player_skin', { pngBase64, model });
+  }
+  throw new Error('请在 Tauri 客户端中上传皮肤');
+}
+
+export async function setPlayerSkinModel(
+  model: 'default' | 'slim',
+): Promise<AuthProfile> {
+  if (isTauriRuntime()) {
+    return invoke<AuthProfile>('set_player_skin_model', { model });
+  }
+  throw new Error('请在 Tauri 客户端中切换皮肤模型');
+}
+
+export async function resetPlayerSkin(): Promise<AuthProfile> {
+  if (isTauriRuntime()) {
+    return invoke<AuthProfile>('reset_player_skin');
+  }
+  throw new Error('请在 Tauri 客户端中重置皮肤');
 }
 
 export async function prepareAndSync(
