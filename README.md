@@ -45,6 +45,10 @@ VoxelHaven/
    - 默认启用 **Hybrid 1.21.1（NeoForge + Fabric 混装）** 与 **自动直连进服 (`autoConnect`)**，内置中文昵称注册登录、**玩家衣橱抽屉（上传自定义 PNG 皮肤、Classic/Slim 模型切换、正/背面全身与披风预览）**、**星币装扮商城抽屉**、**Java 21 智能探测与便携版 Eclipse Temurin 21 一键自动安装**（缓存至 `~/.voxelhaven/runtime/java/`，未安装且未指定自定义路径时一键进服自动拉取）、**Minecraft SLP 实时测速与多服切换收藏卡片**、**Authlib-Injector 多镜像自动缓存与 SHA-256 校验**、**MC 1.21.1 + NeoForge 21.1.269 / Fabric 0.20.1 运行时自动拉取**、**真实 `-p` / `-cp` JVM 参数构建器**、SHA-256 增量模组与资源包/预设同步与无头 CLI `vh-launcher-cli`。
    - Tauri v2 桌面端已支持全异步命令、**真·一键进游戏 / 停止进程生命周期管理**、实时下载进度条以及可筛选/搜索/复制的 **实时游戏日志控制台 (`LogConsole`)**。
    - Arch/CachyOS Linux 打包原生桌面窗口前需安装：`sudo pacman -S webkit2gtk-4.1`。
+6. **全栈服务端性能优化**
+   - **Minecraft 服务端模组**：`RealmDataStore` 改为主线程一致性快照 + 独立 I/O 线程合并写盘 + 临时文件原子替换（不再在 tick 线程同步全量写 JSON）；面板同步 outbox 使用专用单线程守护执行器；桥接 HTTP 改用 Java 21 虚拟线程并流式传输模组 JAR；`ModuleManager` 缓存启用模块快照，方块破坏/死亡/快捷操作热路径不再逐模块查表；Tab/粒子/名称格式化路径去除 Optional 分配，TPS 滚动均值降为 O(1)；配置文件原子写入。
+   - **Web 管理后台服务端**：账号/令牌/UUID O(1) 哈希索引替代线性扫描；scrypt 密码校验改异步，避免阻塞事件循环；RSA 密钥内存缓存 + Yggdrasil 签名响应缓存；`store.json` 压缩序列化 + `setImmediate` 合并写盘 + 优雅停机强制落盘；内容寻址纹理启用强缓存；模组代理流式转发 + 在线模组列表短 TTL 缓存。
+   - **部署默认值**：`package-server.sh` 生成的启动脚本内置 G1GC 低停顿调优参数（`-Xms/-Xmx` 统一由 `SERVER_MEMORY` 控制），默认 `view-distance=8` / `simulation-distance=6` 与 `max-tick-time=60000`。
 
 ## 快速启动与打包
 
